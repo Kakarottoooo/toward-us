@@ -865,6 +865,13 @@ ${text}` : text, target);
   };
   const voiceActive = voice.listening || voice.connecting || finishingVoice;
   const voicePreview = voiceActive ? joinVoice([voiceText, voice.partial?.text || ""]) : "";
+  const privateDictation = channel === "me" && voiceActive && recording.current !== null;
+  const composerText = privateDictation ? joinVoice([draft, voicePreview]).slice(0, DRAFT_LIMIT) : draft;
+  useLayoutEffect(() => {
+    if (!privateDictation) return;
+    const input = composerRef.current?.querySelector("textarea");
+    if (input) input.scrollTop = input.scrollHeight;
+  }, [privateDictation, composerText]);
   const wasActive = useRef(false);
   useEffect(() => {
     if (wasActive.current && !voiceActive) {
@@ -1374,7 +1381,7 @@ ${text}` : text, target);
         </>}
       {channel === "me" && queued.map((item) => <article key={item.itemId} className="conversation-message from-me is-sending"><p dir="auto">{item.text}</p></article>)}
       {working && <AgentTyping activity={working} language={language} inUs={channel === "us"} />}
-      {voicePreview && !dictating && <article className={`conversation-message ${channel === "us" && talkTogether && speaker === "partner" ? "from-partner" : "from-me"}`} aria-live="off" data-testid="conversation-dictation-preview">
+      {channel === "us" && voicePreview && !dictating && <article className={`conversation-message ${talkTogether && speaker === "partner" ? "from-partner" : "from-me"}`} aria-live="off">
         <span>{t("未发送", "Unsent", "Sin enviar")}</span>
         <p dir="auto">{voicePreview}</p>
       </article>}
@@ -1404,7 +1411,7 @@ ${text}` : text, target);
           {item.text && <span>{item.text}</span>}{item.photoIds.length > 0 && <small>{t(`照片：${item.photoIds.length}`, `Photos: ${item.photoIds.length}`, `Fotos: ${item.photoIds.length}`)}</small>}</span>
         <span className="conversation-retry-actions"><button type="button" disabled={pending.us > 0} onClick={() => discardShared(item.itemId)}>{t("删除", "Delete", "Eliminar")}</button><button type="button" disabled={pending.us > 0} onClick={() => void deliverShared(item)}>{t("重试", "Retry", "Reintentar")}</button></span>
       </div>)}
-      {voiceActive && recording.current && <div className="conversation-dictation">
+      {privateDictation && <div className="conversation-dictation">
         <p className="conversation-listening" role="status">{finishingVoice
           ? t("正在收尾转写…", "Finishing transcription…", "Terminando la transcripción…")
           : voice.connecting ? t("正在打开麦克风…", "Opening microphone…", "Abriendo el micrófono…")
@@ -1429,15 +1436,18 @@ ${text}` : text, target);
         <div className="conversation-input">
           <button type="button" className="conversation-photo" onClick={() => { keyboard.hide(); fileRef.current?.click(); }} disabled={attachments.length >= 6} aria-label={t("发照片", "Send a photo", "Enviar una foto")} data-testid="conversation-photo"><ImageSquare size={22} /></button>
           <input ref={fileRef} type="file" accept="image/*,.txt,.zip,.json,.csv,.xml,.html" multiple hidden onChange={(event) => void pickPhotos(event.target.files)} data-testid="conversation-photo-input" />
-          {draft.length >= DRAFT_LIMIT - 200 && <small className="composer-count" aria-live="polite" data-testid="composer-count">{draft.length}/{DRAFT_LIMIT}</small>}
-          <KeyboardTextarea dir="auto" onPaste={(event) => {
+          {composerText.length >= DRAFT_LIMIT - 200 && <small className="composer-count" aria-live={privateDictation ? "off" : "polite"} data-testid="composer-count">{composerText.length}/{DRAFT_LIMIT}</small>}
+          <KeyboardTextarea dir="auto" readOnly={privateDictation} onFocus={(event) => {
+            if (privateDictation) { event.currentTarget.blur(); keyboard.hide(); }
+          }} onPaste={(event) => {
+            if (privateDictation) return;
             const pasted = event.clipboardData.getData("text/plain");
             if (!pasted) return;
             pastedDraft.current[channel] = true;
             // The box holds 2,000 characters; a longer paste is cut, and says so instead of losing the rest silently.
             const field = event.currentTarget;
             if (draft.length - (field.selectionEnd - field.selectionStart) + pasted.length > DRAFT_LIMIT) setNotice(t("只放得下前 2000 个字，后面的部分没有贴进来。", "Only the first 2,000 characters fit; the rest wasn't pasted.", "Solo caben los primeros 2000 caracteres; el resto no se pegó."));
-          }} data-testid="conversation-input" aria-label={bareName(placeholder)} aria-describedby={audienceId} value={draft} onChange={(event) => setDraft(event.target.value)} rows={1} maxLength={DRAFT_LIMIT} placeholder={bareName(placeholder)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!voiceActive) void send(); } }} />
+          }} data-testid="conversation-input" aria-label={bareName(placeholder)} aria-describedby={audienceId} value={composerText} onChange={(event) => setDraft(event.target.value)} rows={1} maxLength={DRAFT_LIMIT} placeholder={bareName(placeholder)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!voiceActive) void send(); } }} />
           <button type="button" className={`conversation-mic ${voice.listening ? "listening" : ""}`} disabled={finishingVoice} onClick={() => void toggleVoice()} aria-pressed={voice.listening} aria-label={voice.listening || voice.connecting ? t("结束语音", "End voice", "Terminar voz") : t("开始语音", "Start voice", "Iniciar voz")}>{voice.listening || voice.connecting ? <StopCircle size={22} weight="fill" /> : <Microphone size={22} />}</button>
           {generating[channel] || channel === "me" && pendingScreenshot ? <button type="button" className="conversation-send" onClick={() => generating[channel] ? stopReply(channel) : void stopScreenshot()} aria-label={t("停止生成", "Stop generating", "Detener respuesta")}><span aria-hidden="true">■</span></button> :
           <button type="button" className="conversation-send" onClick={send} disabled={voiceActive || (!draft.trim() && !ready.length) || uploading} aria-label={bareName(sendLabel)} title={bareName(sendLabel)} data-testid="conversation-send"><PaperPlaneRight size={20} weight="fill" /></button>}

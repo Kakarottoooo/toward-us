@@ -51,9 +51,11 @@ test("private dictation stays in an editable draft until send, and supports inte
       state.events({ data: JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id, transcript }) });
     }
   });
-  await expect(page.getByTestId("conversation-dictation-preview")).toContainText("周五提醒我散步改到九点");
+  await expect(page.getByTestId("conversation-input")).toHaveValue("周五提醒我散步改到九点");
+  await expect(page.locator(".conversation-message.from-me")).toHaveCount(0);
   expect(received).toEqual([]);
   await page.getByRole("button", { name: "结束语音" }).click();
+  await expect(page.getByTestId("conversation-input")).toBeEditable();
   await expect(page.getByTestId("conversation-input")).toHaveValue("周五提醒我散步改到九点");
   expect(received).toEqual([]);
   await page.getByTestId("conversation-send").click();
