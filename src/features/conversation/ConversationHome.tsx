@@ -864,6 +864,7 @@ ${text}` : text, target);
     stop: () => stopVoice(),
   };
   const voiceActive = voice.listening || voice.connecting || finishingVoice;
+  const voicePreview = voiceActive ? joinVoice([voiceText, voice.partial?.text || ""]) : "";
   const wasActive = useRef(false);
   useEffect(() => {
     if (wasActive.current && !voiceActive) {
@@ -1371,9 +1372,12 @@ ${text}` : text, target);
           <OlderWindow count={olderMessages.length} keyOf={(index) => sharedMessages[index]?.id || String(index)} render={(start, end) => sharedMessages.slice(start, end).map((message, offset) => sharedMessage(message, start + offset))} /><div ref={olderRef} className="conversation-seam" aria-hidden="true" />{sharedMessages.slice(olderMessages.length).map((message, index) => sharedMessage(message, index + olderMessages.length))}
           {draftCard && <article className="conversation-card draft-card" data-testid="agreement-draft"><header><ChatCircleDots size={16} />{t("Ourever 起草的约定", "Agreement drafted by Ourever", "Acuerdo redactado por Ourever")}</header><strong>{draftCard.title}</strong><p>{draftCard.summary}</p><ol>{draftCard.terms.map((term) => <li key={term}>{term}</li>)}</ol>{!!draftCard.unresolvedPoints?.length && <div className="agreement-open"><small>{t("还没定的", "Still open", "Pendiente")}</small><ul>{draftCard.unresolvedPoints.map((point, index) => <li key={index}>{point}</li>)}</ul></div>}<small>{t("发出后，你们俩都要批准同一版本才生效。", "Once sent, it takes effect only when both of you approve the same version.", "Una vez enviado, solo entra en vigor cuando ambos aprueben la misma versión.")}</small><div className="card-actions"><button className="card-primary" disabled={busy} onClick={() => void draftAgreement()}>{t("发给你们俩批准", "Send for both to approve", "Enviar para que ambos aprueben")}</button></div></article>}
         </>}
-      {(voice.partial?.text || voiceText) && <p className="conversation-partial" data-testid="conversation-dictation-preview">{joinVoice([voiceText, voice.partial?.text || ""])}</p>}
       {channel === "me" && queued.map((item) => <article key={item.itemId} className="conversation-message from-me is-sending"><p dir="auto">{item.text}</p></article>)}
       {working && <AgentTyping activity={working} language={language} inUs={channel === "us"} />}
+      {voicePreview && !dictating && <article className={`conversation-message ${channel === "us" && talkTogether && speaker === "partner" ? "from-partner" : "from-me"}`} aria-live="off" data-testid="conversation-dictation-preview">
+        <span>{t("未发送", "Unsent", "Sin enviar")}</span>
+        <p dir="auto">{voicePreview}</p>
+      </article>}
       {showNudge && <PromiseNudge item={nudge!} partnerName={partnerName} language={language} onSettled={() => setNudge(null)} onOpenAll={() => open("/?view=upcoming")} />}
       {showStarters && !aiOff && <div className="conversation-suggestions" data-testid="private-chat-starters">
         {[t("最近让我觉得被在乎的一件事是…", "I felt cared for when…", "Sentí que me cuidaban cuando…"), t("我希望能和 TA 聊聊…", "I wish we could talk about…", "Me gustaría que habláramos de…")].map((text) =>
