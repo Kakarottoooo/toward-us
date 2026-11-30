@@ -123,6 +123,9 @@
 .conversation-input .conversation-mic.listening { background: var(--jian-red); color: #fff; }
 .conversation-input .conversation-mention.active { background: var(--jian-blue-soft); color: var(--jian-blue); }
 .conversation-notice, .conversation-listening { margin: 0 4px 8px; color: #5d574f; font-size: 14px; line-height: 1.6; }
+.conversation-dictation { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px; }
+.conversation-dictation button { min-height: 44px; padding: 0 8px; border: 0; background: transparent; color: var(--jian-blue); text-decoration: underline; }
+
 .conversation-notice[role="alert"] { color: #963c32; }
 .conversation-retry { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 4px 8px; font-size: 14px; color: #963c32; }
 .conversation-retry button { min-height: 40px; padding: 0 14px; border: 1px solid currentColor; border-radius: 999px; background: transparent; color: inherit; font-weight: 600; }
