@@ -14,12 +14,12 @@ export function useRealtimeTranscription<T>({
   endpoint: string;
   speakerId: string;
   onCommitted: (payload: T) => void;
-  onError: (message: string) => void;
+  onError: (message: string, source: "microphone" | "connection") => void;
   onTranscript?: (text: string, itemId: string) => Promise<T>;
-  onSpeechStarted?: () => void;
+  onSpeechStarted?: (itemId: string) => void;
 }) {
   // The messages below (and the server's) are Chinese; English and Spanish screens get their own words.
-  const onError = (message: string) => reportError(inInterfaceLanguage(message, currentLanguage()));
+  const onError = (message: string, source: "microphone" | "connection" = "connection") => reportError(inInterfaceLanguage(message, currentLanguage()), source);
   const [listening, setListening] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [partial, setPartial] = useState<PartialTurn | null>(null);
@@ -28,6 +28,8 @@ export function useRealtimeTranscription<T>({
   const streamRef = useRef<MediaStream | null>(null);
   const channelRef = useRef<RTCDataChannel | null>(null);
   const connectionTimerRef = useRef<number | null>(null);
+  const finishRef = useRef<{ resolve: () => void; earliest: number; deadline: number; check?: number } | null>(null);
+  const completedRef = useRef(new Set<string>());
   const itemSpeakersRef = useRef(new Map<string, string>());
   const itemTextRef = useRef(new Map<string, string>());
   const callbacksRef = useRef({ onCommitted, onError, onTranscript, onSpeechStarted });
@@ -39,6 +41,9 @@ export function useRealtimeTranscription<T>({
 
   const stop = () => {
     generationRef.current += 1;
+    const finish = finishRef.current;
+    finishRef.current = null;
+    if (finish) { window.clearTimeout(finish.check); finish.resolve(); }
     if (connectionTimerRef.current !== null) window.clearTimeout(connectionTimerRef.current);
     connectionTimerRef.current = null;
     channelRef.current?.close();
@@ -49,6 +54,7 @@ export function useRealtimeTranscription<T>({
     streamRef.current = null;
     itemSpeakersRef.current.clear();
     itemTextRef.current.clear();
+    completedRef.current.clear();
     setListening(false);
     setConnecting(false);
     setPartial(null);
@@ -56,7 +62,40 @@ export function useRealtimeTranscription<T>({
 
   useEffect(() => stop, []);
 
+  function checkFinished() {
+    const finish = finishRef.current;
+    if (!finish) return;
+    window.clearTimeout(finish.check);
+    const now = Date.now();
+    if (now >= finish.deadline) {
+      // If the service didn't deliver its final event, keep the text already received.
+      for (const [itemId, text] of itemTextRef.current) void commit(itemId, text);
+      stop();
+    } else if (now >= finish.earliest && itemTextRef.current.size === 0) {
+      stop();
+    } else {
+      finish.check = window.setTimeout(checkFinished, (itemTextRef.current.size ? finish.deadline : finish.earliest) - now);
+    }
+  }
+
+  const finish = () => {
+    if (channelRef.current?.readyState !== "open" || !streamRef.current) {
+      stop();
+      return Promise.resolve();
+    }
+    // A disabled track gives the server the silence it needs to finish an active phrase without
+    // recording more speech. Keep the data channel open for the final transcription.
+    for (const track of streamRef.current.getAudioTracks()) track.enabled = false;
+    return new Promise<void>((resolve) => {
+      const now = Date.now();
+      finishRef.current = { resolve, earliest: now + 1100, deadline: now + 6500 };
+      checkFinished();
+    });
+  };
+
   const commit = async (itemId: string, transcript: string) => {
+    if (completedRef.current.has(itemId)) return;
+    completedRef.current.add(itemId);
     const text = transcript.trim();
     const turnSpeaker = itemSpeakersRef.current.get(itemId) || speakerRef.current;
     itemSpeakersRef.current.delete(itemId);
@@ -87,8 +126,9 @@ export function useRealtimeTranscription<T>({
     try {
       const data = JSON.parse(event.data);
       const itemId = String(data.item_id || "");
+      if (completedRef.current.has(itemId)) return;
       if (data.type === "input_audio_buffer.speech_started" && itemId) {
-        callbacksRef.current.onSpeechStarted?.();
+        callbacksRef.current.onSpeechStarted?.(itemId);
         itemSpeakersRef.current.set(itemId, speakerRef.current);
         itemTextRef.current.set(itemId, "");
         setPartial({ itemId, speakerId: speakerRef.current, text: "" });
@@ -100,7 +140,14 @@ export function useRealtimeTranscription<T>({
         itemSpeakersRef.current.set(itemId, turnSpeaker);
         setPartial({ itemId, speakerId: turnSpeaker, text });
       }
-      if (data.type === "conversation.item.input_audio_transcription.completed" && itemId) void commit(itemId, String(data.transcript || itemTextRef.current.get(itemId) || ""));
+      if (data.type === "conversation.item.input_audio_transcription.completed" && itemId) {
+        void commit(itemId, String(data.transcript || itemTextRef.current.get(itemId) || ""));
+        checkFinished();
+      }
+      if (data.type === "conversation.item.input_audio_transcription.failed" && itemId && finishRef.current) {
+        void commit(itemId, itemTextRef.current.get(itemId) || "");
+        checkFinished();
+      }
       if (data.type === "error") onError(data.error?.message || "实时语音连接发生错误。");
     } catch {
       onError("实时语音返回了无法识别的数据。");
@@ -117,6 +164,7 @@ export function useRealtimeTranscription<T>({
       return;
     }
     setConnecting(true);
+    let microphoneReady = false;
     try {
       let permissionTimedOut = false;
       const microphone = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }).then((stream) => {
@@ -127,20 +175,22 @@ export function useRealtimeTranscription<T>({
         microphone,
         new Promise((_, reject) => window.setTimeout(() => { permissionTimedOut = true; reject(new Error("麦克风授权已超时，请重新点击并允许访问。")); }, 12_000)),
       ]);
+      microphoneReady = true;
+      streamRef.current = stream;
       const peer = new RTCPeerConnection();
       const channel = peer.createDataChannel("oai-events");
       stream.getAudioTracks().forEach((track) => peer.addTrack(track, stream));
-      channel.onmessage = handleEvent;
-      channel.onopen = () => { if (connectionTimerRef.current !== null) window.clearTimeout(connectionTimerRef.current); connectionTimerRef.current = null; setConnecting(false); setListening(true); };
-      channel.onclose = () => setListening(false);
+      channel.onmessage = (event) => { if (generation === generationRef.current) handleEvent(event); };
+      channel.onopen = () => { if (generation !== generationRef.current) return; if (connectionTimerRef.current !== null) window.clearTimeout(connectionTimerRef.current); connectionTimerRef.current = null; setConnecting(false); setListening(true); };
+      channel.onclose = () => { if (generation === generationRef.current) stop(); };
       peer.onconnectionstatechange = () => {
-        if (["failed", "closed", "disconnected"].includes(peer.connectionState)) stop();
+        if (generation === generationRef.current && ["failed", "closed", "disconnected"].includes(peer.connectionState)) stop();
       };
-      streamRef.current = stream;
       peerRef.current = peer;
       channelRef.current = channel;
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
+      if (generation !== generationRef.current) return;
       const response = await fetch(endpointOverride, { method: "POST", credentials: "same-origin", headers: { "content-type": "application/sdp" }, body: offer.sdp || "" });
       const answer = await response.text();
       if (generation !== generationRef.current) return;
@@ -150,15 +200,16 @@ export function useRealtimeTranscription<T>({
         throw new Error(message);
       }
       await peer.setRemoteDescription({ type: "answer", sdp: answer });
+      if (generation !== generationRef.current || channel.readyState === "open") return;
       connectionTimerRef.current = window.setTimeout(() => {
         if (channel.readyState !== "open") { stop(); onError("实时语音连接超时，请重试；文字输入仍可继续使用。"); }
       }, 12_000);
     } catch (error) {
       if (generation !== generationRef.current) return;
       stop();
-      onError((error as Error).message || "没有获得麦克风权限，仍可使用文字。");
+      onError((error as Error).message || "没有获得麦克风权限，仍可使用文字。", microphoneReady ? "connection" : "microphone");
     }
   };
 
-  return { listening, connecting, partial, start, stop };
+  return { listening, connecting, partial, start, finish, stop };
 }

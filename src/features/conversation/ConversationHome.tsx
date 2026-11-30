@@ -739,6 +739,7 @@ ${text}` : text, target);
   // Together in Ourever: the people row is gone, so Just me is the one conversation again.
   useEffect(() => { if (stage === "together" && threadRef.current) openThread(null); }, [stage]);
   const send = async () => {
+    if (voiceActive) return;
     const text = draft.trim(); if (generating[channel] || (!text && !ready.length) || uploading) return;
     if (pastedDraft.current[channel] || (channel === "me" && looksLikePastedChat(text))) {
       if (!await confirmImport(channel === "us" ? "shared" : "private")) return;
@@ -790,47 +791,138 @@ ${text}` : text, target);
   };
 
   const channelRef = useRef(channel); channelRef.current = channel;
-  // Voice input can also fill a daily-question answer: then what is heard goes into that card, not the composer.
+  // Daily answers and deliberately enabled "talk together" use their own destinations.
   const dictation = useRef<((text: string) => void) | null>(null);
   const [dictating, setDictating] = useState("");
+  const recording = useRef<Map<string, string> | null>(null);
+  const voiceRequest = useRef(0);
+  const finishing = useRef(false);
+  const [startingVoice, setStartingVoice] = useState(false);
+  const [finishingVoice, setFinishingVoice] = useState(false);
+  const [voiceText, setVoiceText] = useState("");
+  const joinVoice = (parts: string[]) => parts.filter(Boolean).reduce((text, next) => {
+    const space = text && (language !== "zh" || /[\p{Script=Latin}\p{N}]$/u.test(text) && /^[\p{Script=Latin}\p{N}]/u.test(next));
+    return text + (space ? " " : "") + next;
+  }, "");
   const heard = async (text: string, itemId: string) => {
-    if (STOP_VOICE.test(text.trim())) { voice.stop(); return null; }
-    if (dictation.current) { dictation.current(text); return null; }
-    // In "Us" speech only fills the box: nothing reaches the partner until the member taps send.
-    if (channelRef.current === "us") { if (talking.current.on) { setAskAgent(null); void sendShared(text, [], talking.current.speaker, recipientFor(text)); } else setDraft((value) => value ? `${value} ${text}` : text, "us"); return null; }
-    return sendPrivate(text, itemId, true);
+    if (dictation.current) { if (STOP_VOICE.test(text)) voice.stop(); else dictation.current(text); return null; }
+    if (channelRef.current === "us") {
+      if (STOP_VOICE.test(text)) voice.stop();
+      else if (talking.current.on) { setAskAgent(null); void sendShared(text, [], talking.current.speaker, recipientFor(text)); }
+      else setDraft((value) => joinVoice([value, text]).slice(0, DRAFT_LIMIT), "us");
+      return null;
+    }
+    if (recording.current) {
+      recording.current.set(itemId, text);
+      setVoiceText(joinVoice([...recording.current.values()]));
+    }
+    return null;
+  };
+  const takeVoiceDraft = () => {
+    const take = recording.current;
+    recording.current = null;
+    setVoiceText("");
+    if (!take) return;
+    const text = joinVoice([...take.values()]);
+    if (!text) return;
+    if (joinVoice([draft, text]).length > DRAFT_LIMIT) setNotice(t(
+      "只放得下前 2000 个字，请分次听写。",
+      "Only the first 2,000 characters fit. Dictate the rest separately.",
+      "Solo caben los primeros 2000 caracteres. Dicta el resto por separado."));
+    setDraft((value) => joinVoice([value, text]).slice(0, DRAFT_LIMIT), "me");
   };
   const voiceUnavailable = (message: string) => setNotice(t(message, "Voice is unavailable right now. You can still type.", "La voz no está disponible ahora. Puedes seguir escribiendo."));
-  // Realtime voice first; when that service is unavailable, the phone's own speech recognition takes over.
   const phoneSpeech = useRef(false);
-  const speech = useBrowserSpeech({ lang: languageTag(language), onTranscript: heard, onError: voiceUnavailable });
+  const speech = useBrowserSpeech({ lang: languageTag(language), onTranscript: heard, onError: voiceUnavailable, discardOnStop: true });
   const realtime = useRealtimeTranscription<unknown>({
     endpoint: session ? `/api/assistant/sessions/${session.id}/realtime` : "", speakerId: user.id,
-    onSpeechStarted: () => window.speechSynthesis?.cancel(),
+    onSpeechStarted: (itemId) => {
+      window.speechSynthesis?.cancel();
+      if (recording.current && !recording.current.has(itemId)) recording.current.set(itemId, "");
+    },
     onTranscript: heard,
     onCommitted: () => {},
-    onError: (message) => { realtime.stop(); if (browserSpeechAvailable()) { phoneSpeech.current = true; speech.start(); } else voiceUnavailable(message); },
+    onError: (message, source) => {
+      realtime.stop();
+      if (source === "connection" && !realtime.listening && !finishing.current && browserSpeechAvailable()) {
+        phoneSpeech.current = true;
+        speech.start();
+      } else voiceUnavailable(message);
+    },
   });
-  const voice = { listening: realtime.listening || speech.listening, connecting: realtime.connecting, partial: speech.partial ? { text: speech.partial } : realtime.partial, stop: () => { realtime.stop(); speech.stop(); } };
-  const voiceActive = voice.listening || voice.connecting;
+  const stopVoice = (keep = true) => {
+    voiceRequest.current += 1;
+    if (keep) takeVoiceDraft(); else { recording.current = null; setVoiceText(""); }
+    finishing.current = false;
+    setStartingVoice(false); setFinishingVoice(false);
+    realtime.stop(); speech.stop();
+  };
+  const voice = {
+    listening: realtime.listening || speech.listening,
+    connecting: startingVoice || realtime.connecting,
+    partial: speech.partial ? { text: speech.partial } : realtime.partial,
+    stop: () => stopVoice(),
+  };
+  const voiceActive = voice.listening || voice.connecting || finishingVoice;
+  const voicePreview = voiceActive ? joinVoice([voiceText, voice.partial?.text || ""]) : "";
   const wasActive = useRef(false);
-  useEffect(() => { if (wasActive.current && !voiceActive) { dictation.current = null; setDictating(""); } wasActive.current = voiceActive; }, [voiceActive]);
+  useEffect(() => {
+    if (wasActive.current && !voiceActive) {
+      takeVoiceDraft();
+      dictation.current = null; setDictating("");
+    }
+    wasActive.current = voiceActive;
+  }, [voiceActive]);
+  const interrupted = useRef(stopVoice); interrupted.current = stopVoice;
+  useEffect(() => {
+    const stop = () => interrupted.current();
+    const visibility = () => { if (document.hidden) stop(); };
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", stop);
+    return () => {
+      voiceRequest.current += 1;
+      recording.current = null;
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", stop);
+    };
+  }, []);
   const dictate = (id: string, append: ((text: string) => void) | null) => {
     keyboard.hide(); window.speechSynthesis?.cancel();
+    if (recording.current) stopVoice();
     dictation.current = append; setDictating(append ? id : "");
-    if (!append) voice.stop(); else if (!voiceActive) void startVoice();
+    if (!append) stopVoice(); else if (!voiceActive || !voice.listening) void startVoice();
   };
   const toggleVoice = async () => {
     keyboard.hide(); window.speechSynthesis?.cancel();
+    if (finishing.current) return;
+    if (voiceActive) {
+      if (voice.listening && (recording.current || channel === "us" && !dictation.current && !talking.current.on)) {
+        const request = voiceRequest.current;
+        finishing.current = true;
+        setFinishingVoice(true);
+        await (speech.listening ? speech.finish() : realtime.finish());
+        if (request !== voiceRequest.current) return;
+        stopVoice();
+      } else stopVoice();
+      return;
+    }
     dictation.current = null; setDictating("");
-    if (voice.listening || voice.connecting) { voice.stop(); return; }
+    if (channel === "me") recording.current = new Map();
     await startVoice();
   };
   const startVoice = async () => {
     setNotice("");
-    if (phoneSpeech.current) { speech.start(); return; }
-    try { const active = await ensureSession(); await realtime.start(`/api/assistant/sessions/${active!.id}/realtime`); }
-    catch (error) { if (browserSpeechAvailable()) { phoneSpeech.current = true; speech.start(); } else setNotice(errorText(error as ApiError)); }
+    const request = ++voiceRequest.current;
+    setStartingVoice(true);
+    try {
+      if (phoneSpeech.current) { speech.start(); return; }
+      const active = await ensureSession();
+      if (request === voiceRequest.current) await realtime.start(`/api/assistant/sessions/${active!.id}/realtime`);
+    } catch (error) {
+      if (request !== voiceRequest.current) return;
+      if (browserSpeechAvailable()) { phoneSpeech.current = true; speech.start(); }
+      else setNotice(errorText(error as ApiError));
+    } finally { if (request === voiceRequest.current) setStartingVoice(false); }
   };
   const switchChannel = (next: Channel) => { if (next === channel || (next === "us" && usHidden)) return; keyboard.hide(); voice.stop(); setNotice(""); setRevising(false); setAttachments([]); if (next === "me") setUnreadMe(false); setChannel(next); };
   // The drawer is modal navigation: dismiss the keyboard and voice before it covers the conversation.
@@ -1280,9 +1372,12 @@ ${text}` : text, target);
           <OlderWindow count={olderMessages.length} keyOf={(index) => sharedMessages[index]?.id || String(index)} render={(start, end) => sharedMessages.slice(start, end).map((message, offset) => sharedMessage(message, start + offset))} /><div ref={olderRef} className="conversation-seam" aria-hidden="true" />{sharedMessages.slice(olderMessages.length).map((message, index) => sharedMessage(message, index + olderMessages.length))}
           {draftCard && <article className="conversation-card draft-card" data-testid="agreement-draft"><header><ChatCircleDots size={16} />{t("Ourever 起草的约定", "Agreement drafted by Ourever", "Acuerdo redactado por Ourever")}</header><strong>{draftCard.title}</strong><p>{draftCard.summary}</p><ol>{draftCard.terms.map((term) => <li key={term}>{term}</li>)}</ol>{!!draftCard.unresolvedPoints?.length && <div className="agreement-open"><small>{t("还没定的", "Still open", "Pendiente")}</small><ul>{draftCard.unresolvedPoints.map((point, index) => <li key={index}>{point}</li>)}</ul></div>}<small>{t("发出后，你们俩都要批准同一版本才生效。", "Once sent, it takes effect only when both of you approve the same version.", "Una vez enviado, solo entra en vigor cuando ambos aprueben la misma versión.")}</small><div className="card-actions"><button className="card-primary" disabled={busy} onClick={() => void draftAgreement()}>{t("发给你们俩批准", "Send for both to approve", "Enviar para que ambos aprueben")}</button></div></article>}
         </>}
-      {voice.partial && <p className="conversation-partial">{voice.partial.text || t("正在听…", "Listening…", "Escuchando…")}</p>}
       {channel === "me" && queued.map((item) => <article key={item.itemId} className="conversation-message from-me is-sending"><p dir="auto">{item.text}</p></article>)}
       {working && <AgentTyping activity={working} language={language} inUs={channel === "us"} />}
+      {voicePreview && !dictating && <article className={`conversation-message ${channel === "us" && talkTogether && speaker === "partner" ? "from-partner" : "from-me"}`} aria-live="off" data-testid="conversation-dictation-preview">
+        <span>{t("未发送", "Unsent", "Sin enviar")}</span>
+        <p dir="auto">{voicePreview}</p>
+      </article>}
       {showNudge && <PromiseNudge item={nudge!} partnerName={partnerName} language={language} onSettled={() => setNudge(null)} onOpenAll={() => open("/?view=upcoming")} />}
       {showStarters && !aiOff && <div className="conversation-suggestions" data-testid="private-chat-starters">
         {[t("最近让我觉得被在乎的一件事是…", "I felt cared for when…", "Sentí que me cuidaban cuando…"), t("我希望能和 TA 聊聊…", "I wish we could talk about…", "Me gustaría que habláramos de…")].map((text) =>
@@ -1309,9 +1404,15 @@ ${text}` : text, target);
           {item.text && <span>{item.text}</span>}{item.photoIds.length > 0 && <small>{t(`照片：${item.photoIds.length}`, `Photos: ${item.photoIds.length}`, `Fotos: ${item.photoIds.length}`)}</small>}</span>
         <span className="conversation-retry-actions"><button type="button" disabled={pending.us > 0} onClick={() => discardShared(item.itemId)}>{t("删除", "Delete", "Eliminar")}</button><button type="button" disabled={pending.us > 0} onClick={() => void deliverShared(item)}>{t("重试", "Retry", "Reintentar")}</button></span>
       </div>)}
-      {voice.listening && channel === "me" && <p className="conversation-listening">{t("正在听。说“结束语音”即可停止。", "Listening. Say “stop listening” to finish.", "Escuchando. Di «deja de escuchar» para terminar.")}</p>}
+      {voiceActive && recording.current && <div className="conversation-dictation">
+        <p className="conversation-listening" role="status">{finishingVoice
+          ? t("正在收尾转写…", "Finishing transcription…", "Terminando la transcripción…")
+          : voice.connecting ? t("正在打开麦克风…", "Opening microphone…", "Abriendo el micrófono…")
+          : t("正在听，可以停顿。说完点停止，检查文字后再发送。", "Listening. Take your time, then stop and review before sending.", "Escuchando. Haz pausas si quieres. Termina y revisa antes de enviar.")}</p>
+        <button type="button" onClick={() => stopVoice(false)}>{t("取消听写", "Cancel dictation", "Cancelar dictado")}</button>
+      </div>}
       {voice.listening && channel === "us" && !dictating && <div className="together-voice" data-testid="together-voice">
-        <label className="together-switch"><input type="checkbox" checked={talkTogether} onChange={(event) => setTalkTogether(event.target.checked)} /><span>{t("一起说：每句直接发到“我们俩”", "Talk together: each sentence goes straight to Us", "Hablar juntos: cada frase va directo a Nosotros")}</span></label>
+        <label className="together-switch"><input type="checkbox" checked={talkTogether} disabled={finishingVoice} onChange={(event) => setTalkTogether(event.target.checked)} /><span>{t("一起说：每句直接发到“我们俩”", "Talk together: each sentence goes straight to Us", "Hablar juntos: cada frase va directo a Nosotros")}</span></label>
         {talkTogether ? <div className="together-speakers" role="group" aria-label={t("谁在说", "Who is speaking", "Quién habla")}><span>{t("谁在说", "Speaking", "Habla")}</span>{(["me", "partner"] as const).map((who) => <button key={who} type="button" className={speaker === who ? "active" : ""} aria-pressed={speaker === who} onClick={() => setSpeaker(who)}>{who === "me" ? user.name : partnerName}</button>)}</div>
           : <p>{t("说完的话会先放进输入框，确认后再发。", "What you say goes into the box first; send it when ready.", "Lo que digas va primero al cuadro; envíalo cuando quieras.")}</p>}
       </div>}
@@ -1336,10 +1437,10 @@ ${text}` : text, target);
             // The box holds 2,000 characters; a longer paste is cut, and says so instead of losing the rest silently.
             const field = event.currentTarget;
             if (draft.length - (field.selectionEnd - field.selectionStart) + pasted.length > DRAFT_LIMIT) setNotice(t("只放得下前 2000 个字，后面的部分没有贴进来。", "Only the first 2,000 characters fit; the rest wasn't pasted.", "Solo caben los primeros 2000 caracteres; el resto no se pegó."));
-          }} data-testid="conversation-input" aria-label={bareName(placeholder)} aria-describedby={audienceId} value={draft} onChange={(event) => setDraft(event.target.value)} rows={1} maxLength={DRAFT_LIMIT} placeholder={bareName(placeholder)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />
-          <button type="button" className={`conversation-mic ${voice.listening ? "listening" : ""}`} onClick={() => void toggleVoice()} aria-pressed={voice.listening} aria-label={voice.listening || voice.connecting ? t("结束语音", "End voice", "Terminar voz") : t("开始语音", "Start voice", "Iniciar voz")}>{voice.listening || voice.connecting ? <StopCircle size={22} weight="fill" /> : <Microphone size={22} />}</button>
+          }} data-testid="conversation-input" aria-label={bareName(placeholder)} aria-describedby={audienceId} value={draft} onChange={(event) => setDraft(event.target.value)} rows={1} maxLength={DRAFT_LIMIT} placeholder={bareName(placeholder)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!voiceActive) void send(); } }} />
+          <button type="button" className={`conversation-mic ${voice.listening ? "listening" : ""}`} disabled={finishingVoice} onClick={() => void toggleVoice()} aria-pressed={voice.listening} aria-label={voice.listening || voice.connecting ? t("结束语音", "End voice", "Terminar voz") : t("开始语音", "Start voice", "Iniciar voz")}>{voice.listening || voice.connecting ? <StopCircle size={22} weight="fill" /> : <Microphone size={22} />}</button>
           {generating[channel] || channel === "me" && pendingScreenshot ? <button type="button" className="conversation-send" onClick={() => generating[channel] ? stopReply(channel) : void stopScreenshot()} aria-label={t("停止生成", "Stop generating", "Detener respuesta")}><span aria-hidden="true">■</span></button> :
-          <button type="button" className="conversation-send" onClick={send} disabled={(!draft.trim() && !ready.length) || uploading} aria-label={bareName(sendLabel)} title={bareName(sendLabel)} data-testid="conversation-send"><PaperPlaneRight size={20} weight="fill" /></button>}
+          <button type="button" className="conversation-send" onClick={send} disabled={voiceActive || (!draft.trim() && !ready.length) || uploading} aria-label={bareName(sendLabel)} title={bareName(sendLabel)} data-testid="conversation-send"><PaperPlaneRight size={20} weight="fill" /></button>}
         </div>}
     </footer>}
     {importDialog}

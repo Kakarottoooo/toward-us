@@ -5,8 +5,11 @@ test.beforeEach(async ({ context }) => { await context.addInitScript(() => local
 
 // Transport fixtures exercise the UI and microphone lifecycle. Semantic execution
 // and persistence are covered separately through the real application API.
-test("the private conversation supports queued speech, interruption and text retry", async ({ page, context }) => {
-  await context.request.post("/api/auth/register", { data: { aiConsent: true, name: "Voice tester", email: `voice-ui-${Date.now()}@example.invalid`, password: "synthetic-password-2026" } });
+test("private dictation stays in an editable draft until send, and supports interruption and text retry", async ({ page, context }) => {
+  const account = await context.request.post("/api/auth/register", { data: { adultConfirmed: true, name: "Voice tester", email: `voice-ui-${Date.now()}@example.invalid`, password: "synthetic-password-2026" } });
+  expect(account.status()).toBe(201);
+  expect((await context.request.post("/api/privacy/ai-consent", { data: { agree: true, noticeVersion: "2026-11-18", language: "zh" } })).ok()).toBe(true);
+  await context.addInitScript(() => localStorage.setItem("toward-us.language", "zh"));
   const messages: Array<Record<string, unknown>> = [];
   const received: string[] = [];
   let failOnce = true;
@@ -48,15 +51,20 @@ test("the private conversation supports queued speech, interruption and text ret
       state.events({ data: JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id, transcript }) });
     }
   });
-  await expect(page.locator(".conversation-message.from-me")).toHaveCount(2);
-  expect(received).toEqual(["speech-one", "speech-two"]);
-  await expect(page.locator(".conversation-card").last()).toContainText("周末散步");
+  await expect(page.getByTestId("conversation-dictation-preview")).toContainText("周五提醒我散步改到九点");
+  expect(received).toEqual([]);
   await page.getByRole("button", { name: "结束语音" }).click();
+  await expect(page.getByTestId("conversation-input")).toHaveValue("周五提醒我散步改到九点");
+  expect(received).toEqual([]);
+  await page.getByTestId("conversation-send").click();
+  await expect(page.locator(".conversation-message.from-me")).toHaveCount(1);
+  expect(received).toHaveLength(1);
+  await expect(page.locator(".conversation-card").last()).toContainText("周末散步");
   await page.getByTestId("conversation-input").fill("重试这句话");
   await page.getByTestId("conversation-send").click();
   await expect(page.locator(".conversation-retry")).toBeVisible();
-  await page.locator(".conversation-retry button").click();
-  await expect(page.locator(".conversation-message.from-me")).toHaveCount(3);
+  await page.locator(".conversation-retry").getByRole("button", { name: "重试" }).click();
+  await expect(page.locator(".conversation-message.from-me")).toHaveCount(2);
   expect(received.at(-1)).toBe(received.at(-2));
   // Opening the drawer stops listening; the drawer only lists places to look.
   await page.getByRole("button", { name: "开始语音" }).click();
@@ -67,7 +75,7 @@ test("the private conversation supports queued speech, interruption and text ret
   await page.getByRole("button", { name: "ES", exact: true }).click();
   await page.getByTestId("back-to-conversation").click();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByTestId("conversation-input")).toHaveAttribute("placeholder", "Pega lo que dijo, o cuéntame…");
+  await expect(page.getByTestId("conversation-input")).toHaveAttribute("placeholder", "Pega lo que dijo…");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 

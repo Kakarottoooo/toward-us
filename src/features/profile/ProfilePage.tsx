@@ -5,6 +5,7 @@ import { KeyboardInput, useKeyboard } from "../../mobile";
 import { BottomSheet } from "../navigation/Sheet";
 import { jsonBody, onFresh, peekApi, relationshipApi } from "../relationship/api";
 import { PlayWeek } from "../games/PlayWeek";
+import { matchIdeaMemories } from "../moments/ideaMemories";
 import "./profile.css";
 import { relationshipEvents } from "../relationship/events";
 
@@ -12,17 +13,17 @@ type Category = "food" | "likes" | "dislikes" | "wishes" | "traits" | "people" |
 type Fact = { id: string; version: number; text: string; category: Category; subject: "me" | "partner" | "us"; source: "mine" | "together" | "i_shared" | "partner_shared"; quote: string | null; sharedAt: string | null; updatedAt: string };
 const CATEGORIES: Category[] = ["food", "likes", "dislikes", "wishes", "traits", "people", "history", "other"];
 
-type Shelf = { system?: string; visibility: string; items: Array<{ done?: boolean; idea?: number; archivedAt?: string | null }> };
+type Shelf = { system?: string; relationshipId?: string | null; visibility: string; items: Array<{ title: string; text?: string; date?: string | null; createdAt: string; done?: boolean; idea?: number; archivedAt?: string | null }> };
 /** 我们一起的 (founder 11-07: "放在关于我们"): the couple's watched-together shelf and their 100 little things, counted, each one
  * tap from here. They used to sit among the photo stories in Memories, which is for photos. */
 function TogetherShelves({ language, relationshipId }: { language: Language; relationshipId: string | null }) {
   const t = (zh: string, en: string, es: string) => localized(language, zh, en, es);
-  const [counts, setCounts] = useState<{ watched: number; watching: number; ideas: number } | null>(() => shelfCounts(peekApi<{ spaces: Shelf[] }>("/api/spaces")?.spaces));
+  const [counts, setCounts] = useState<{ watched: number; watching: number; ideas: number } | null>(() => shelfCounts(peekApi<{ spaces: Shelf[] }>("/api/spaces")?.spaces, relationshipId));
   useEffect(() => {
-    const load = () => void relationshipApi<{ spaces: Shelf[] }>("/api/spaces").then(({ spaces }) => setCounts(shelfCounts(spaces))).catch(() => setCounts(null));
+    const load = () => void relationshipApi<{ spaces: Shelf[] }>("/api/spaces").then(({ spaces }) => setCounts(shelfCounts(spaces, relationshipId))).catch(() => setCounts(null));
     load();
     return onFresh((path) => path === "/api/spaces", load);
-  }, []);
+  }, [relationshipId]);
   if (!counts && !relationshipId) return null;
   return <section className="settings-group profile-together" data-testid="profile-together">
     <h2>{t("我们一起的", "Ours, together", "Lo nuestro")}</h2>
@@ -107,7 +108,7 @@ export function ProfilePage({ language, relationshipId }: { language: Language; 
     : t("Ourever 记下的你们俩的习惯和默契。", "What Ourever remembers about you as a couple.", "Lo que Ourever recuerda de ustedes como pareja.");
 
   return <div className="profile-page" data-testid="profile-page">
-    <TogetherShelves language={language} relationshipId={relationshipId} />
+    <TogetherShelves key={relationshipId} language={language} relationshipId={relationshipId} />
     {tabs.length > 1 && <div className="profile-tabs" role="tablist" aria-label={t("关于谁", "About whom", "Sobre quién")}>{tabs.map(([value, name]) => <button key={value} type="button" role="tab" aria-selected={shown === value} className={shown === value ? "active" : ""} onClick={() => setTab(value)} data-testid={`profile-tab-${value}`}>{name}</button>)}</div>}
     <p className="settings-intro">{intro}</p>
     {facts === null ? <p className="profile-empty" role="status">{t("正在打开…", "Opening…", "Abriendo…")}</p>
@@ -146,9 +147,11 @@ export function ProfilePage({ language, relationshipId }: { language: Language; 
   </div>;
 }
 
-function shelfCounts(spaces: Shelf[] | undefined) {
-  const shelf = spaces?.find((space) => space.system === "watched");
+function shelfCounts(spaces: Shelf[] | undefined, relationshipId: string | null) {
+  const shelf = spaces?.find((space) => space.system === "watched" && space.relationshipId === relationshipId);
   if (!spaces || !shelf) return null;
-  const ideas = new Set(spaces.filter((space) => space.system === "moments" && space.visibility === "shared").flatMap((space) => space.items.map((item) => item.idea).filter(Boolean)));
-  return { watched: shelf.items.filter((item) => item.done).length, watching: shelf.items.filter((item) => !item.done).length, ideas: ideas.size };
+  const shared = spaces.filter((space) => space.system === "moments" && space.visibility === "shared" && space.relationshipId === relationshipId)
+    .flatMap((space) => space.items.map((item) => ({ ...item, date: item.date || item.createdAt.slice(0, 10) })));
+  const ideas = [...matchIdeaMemories(shared, new Date().toLocaleDateString("en-CA")).values()].filter((match) => match.completed.length > 0).length;
+  return { watched: shelf.items.filter((item) => item.done).length, watching: shelf.items.filter((item) => !item.done).length, ideas };
 }

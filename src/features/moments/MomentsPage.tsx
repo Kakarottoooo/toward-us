@@ -7,6 +7,7 @@ import { counted, languageTag, localized, type Language } from "../../i18n";
 import { jsonBody, onFresh, peekApi, relationshipApi } from "../relationship/api";
 import { anniversariesOf, firstsOf, holidaysOf, placesOf, tripsOf, yearsOf, type Milestone, type Moment, type Place, type Story } from "./browse";
 import { IdeasSection } from "./IdeasSection";
+import { matchIdeaMemories } from "./ideaMemories";
 import { WatchedShelf, type WatchedItem } from "./WatchedShelf";
 import { PhotoAlbumCard } from "./PhotoAlbumCard";
 import { photoPlugin } from "./photoAlbum";
@@ -18,7 +19,7 @@ import { relationshipEvents } from "../relationship/events";
 const MemoriesMap = lazy(() => import("./MemoriesMap").then((module) => ({ default: module.MemoriesMap })));
 
 type Item = { id: string; version: number; momentGroup?: string; title: string; text: string; date: string | null; done?: boolean; photoId?: string | null; idea?: number; photoEvent?: string; createdAt: string; ownerUserId: string };
-type Album = { id: string; system?: string; visibility: string; items: Item[] };
+type Album = { id: string; relationshipId?: string | null; system?: string; visibility: string; items: Item[] };
 type Checkin = { id: string; text: string; mood?: string | null; createdAt: string; ownerUserId: string; visibility: string };
 type Scale = "years" | "months" | "all";
 type Focus = { title: string; detail?: string; moments: Moment[] };
@@ -26,7 +27,7 @@ type Focus = { title: string; detail?: string; moments: Moment[] };
 /** Moments: the couple's memory album and each member's own, photos first (founder 11-05, like Google Photos): stories Ourever
  * found as bubbles that play full screen, the map and search as icons, a photo wall by month, and years / months / every
  * photo at the bottom. Things are added by telling Ourever. */
-export function MomentsPage({ language, userId, paired, milestones = [], onAsk, aiOff = false }: { language: Language; userId: string; paired: boolean; milestones?: Milestone[]; aiOff?: boolean; onAsk: (text: string, channel: "me" | "us") => void }) {
+export function MomentsPage({ language, userId, paired, relationshipId, milestones = [], onAsk, aiOff = false }: { language: Language; userId: string; paired: boolean; relationshipId?: string; milestones?: Milestone[]; aiOff?: boolean; onAsk: (text: string, channel: "me" | "us") => void }) {
   const t = (zh: string, en: string, es: string) => localized(language, zh, en, es);
   const [kept] = useState(() => { const spaces = peekApi<{ spaces: Album[] }>("/api/spaces"), checkins = peekApi<{ checkins: Checkin[] }>("/api/checkins"); return spaces && checkins ? shapeMoments(spaces.spaces, checkins.checkins, userId) : null; });
   const [moments, setMoments] = useState<Moment[] | null>(() => kept?.moments ?? null);
@@ -114,9 +115,9 @@ export function MomentsPage({ language, userId, paired, milestones = [], onAsk, 
   const photoLabel = (moment: Moment, index: number) => t(`${memoryTitle(moment)}，第 ${index + 1} 张照片`, `${memoryTitle(moment)}, photo ${index + 1}`, `${memoryTitle(moment)}, foto ${index + 1}`);
   const showPhoto = (moment: Moment, index: number) => { keyboard.hide(); setViewer({ title: memoryTitle(moment), photos: moment.photos, start: index }); };
   const photos = (moment: Moment) => <div className={`moment-photos count-${Math.min(moment.photos.length, 3)}`}>{moment.photos.slice(0, 6).map((id, at) => <button key={id} type="button" onClick={() => showPhoto(moment, at)}><img decoding="async" src={`/api/photos/${encodeURIComponent(id)}?w=480`} alt={photoLabel(moment, at)} loading="lazy" draggable={false} /></button>)}</div>;
-  // Ideas done together: the oldest shared memory that names one ticks it, with its first photo.
-  const done = new Map<number, { photo: string | null; date: string }>();
-  for (const moment of [...all].reverse()) if (moment.idea && !done.has(moment.idea)) done.set(moment.idea, { photo: moment.photos[0] || null, date: moment.date });
+  const ideaMemories = useMemo(() => ideasOpen && relationshipId
+    ? matchIdeaMemories((moments ?? []).filter((moment) => moment.shared && moment.relationshipId === relationshipId), today)
+    : new Map(), [ideasOpen, relationshipId, moments, today]);
   const ask = () => onAsk(t("帮我存一个回忆：", "Keep a memory for us: ", "Guarda un recuerdo: "), paired ? "us" : "me");
   const go = (next: Focus) => { setFocus(next); window.scrollTo?.({ top: 0 }); };
 
@@ -143,7 +144,7 @@ export function MomentsPage({ language, userId, paired, milestones = [], onAsk, 
   const openPlace = (place: Place) => go({ title: place.title, detail: count(place.moments.length), moments: place.moments });
   const openMoment = (moment: Moment) => go({ title: moment.title || day(moment.date, true), detail: day(moment.date, true), moments: [moment] });
   const monthTitle = (key: string) => new Date(`${key}-15T12:00:00Z`).toLocaleDateString(languageTag(language), { year: "numeric", month: "long", timeZone: "UTC" });
-  const back = <button type="button" className="moments-back" onClick={() => { setFocus(null); setIdeasOpen(false); }}><ArrowLeft size={18} />{mapOpen ? t("地图", "Map", "Mapa") : t("回忆", "Memories", "Recuerdos")}</button>;
+  const back = <button type="button" className="moments-back" onClick={() => { if (focus) setFocus(null); else setIdeasOpen(false); }}><ArrowLeft size={18} />{focus && ideasOpen ? t("100 件小事", "100 little things", "100 cosas") : mapOpen ? t("地图", "Map", "Mapa") : t("回忆", "Memories", "Recuerdos")}</button>;
 
   const overlays = <>
     {actionError && !editing && <p className="space-error" role="alert">{actionError}</p>}
@@ -178,7 +179,7 @@ export function MomentsPage({ language, userId, paired, milestones = [], onAsk, 
   if (ideasOpen) return <div className="moments-page" data-testid="moments-ideas">
     {back}
     {loadStatus}
-    {moments && !error && <IdeasSection language={language} done={done} onDid={(text) => onAsk(text, "us")} onPlan={(text) => onAsk(text, "us")} onChanged={load} />}
+    {moments && <IdeasSection language={language} matches={ideaMemories} onOpenMemory={openMoment} onDid={(text) => onAsk(text, "us")} onPlan={(text) => onAsk(text, "us")} onChanged={load} />}
   </div>;
 
   // The map is its own page, opened from the globe at the top right (founder 11-05).
@@ -273,7 +274,7 @@ function shapeMoments(spaces: Album[], checkins: Checkin[], userId: string): { w
   const grouped = new Map<string, Moment>();
   for (const album of spaces.filter((space) => space.system === "moments")) for (const item of album.items) {
     const date = item.date || item.createdAt.slice(0, 10), key = JSON.stringify([album.id, item.ownerUserId, item.momentGroup || [date, item.title || item.id]]);
-    const moment = grouped.get(key) || { key, date, version: item.version, title: item.title, text: "", photos: [], ids: [], shared: album.visibility === "shared", mine: item.ownerUserId === userId };
+    const moment = grouped.get(key) || { key, date, version: item.version, title: item.title, text: "", photos: [], ids: [], shared: album.visibility === "shared", relationshipId: album.relationshipId, mine: item.ownerUserId === userId };
     if (item.text && !moment.text) moment.text = item.text;
     if (item.photoId) moment.photos.push(item.photoId);
     if (item.idea && album.visibility === "shared") moment.idea = item.idea;
