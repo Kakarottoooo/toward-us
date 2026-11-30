@@ -738,10 +738,10 @@ ${draft.openOn}` : draft.text).digest("hex") !== digest) throw fail(409, say(ses
   });
   // Background work (a finished chat import) reports into the member's App conversation: the one it started from if it
   // still exists, else their latest, else a new one.
-  async function postNote(userId, { sessionId = null, language = "zh", text, card = null, cards = null, call = null, kind = null, personId = null, replacesScreenshotReplyTo = null, screenshotOutcome = "answered", copyableReply = null }) {
+  async function postNote(userId, { sessionId = null, language = "zh", text, card = null, cards = null, call = null, kind = null, personId = null, replacesScreenshotReplyTo = null, screenshotOutcome = "answered", copyableReply = null, mainConversation = false, deferNotification = false }) {
     let session = sessionId ? await owned(store, sessionId, userId).catch(() => null) : null;
     if (replacesScreenshotReplyTo && !session) return null;
-    if (!session) session = (await store.listRelationshipRecordsForUser("privateAgentThreads", userId)).filter((record) => record.intentType === "assistant" && record.ownerUserId === userId && record.visibility === "private" && !record.archivedAt && record.status === "active" && !record.channel).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    if (!session) session = (await store.listRelationshipRecordsForUser("privateAgentThreads", userId)).filter((record) => record.intentType === "assistant" && record.ownerUserId === userId && record.visibility === "private" && !record.archivedAt && record.status === "active" && !record.channel && (!mainConversation || !record.personId)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     if (!session) session = await createSession(userId, { language, timezone: "UTC" });
     const saved = await store.transaction("reminder-delivery", (tx) => tx.updateRelationshipRecordForUser("privateAgentThreads", session.id, userId, (draft) => {
       if (replacesScreenshotReplyTo) {
@@ -768,12 +768,15 @@ ${draft.openOn}` : draft.text).digest("hex") !== digest) throw fail(409, say(ses
       }
       keepMessages(draft, [...draft.messages, { id: randomUUID(), role: "assistant", text: clean(text, 2000), ...(cards?.length ? { cards } : card ? { cards: [card] } : {}), ...(call ? { call } : {}), ...(kind ? { kind } : {}), ...(personId ? { personId } : {}), createdAt: new Date().toISOString() }]); draft.version += 1;
     }));
-    // Private sessions carry no relationship id; route the event through the member's couple so their open app refreshes.
-    const context = await store.getRelationshipContext(userId);
-    if (saved && context?.relationship) emit({ ...saved, relationshipId: context.relationship.id }, "assistant.updated", userId);
+    if (saved && !deferNotification) await notifyNote(userId, saved);
     return saved;
   }
+  async function notifyNote(userId, saved) {
+    // A private conversation has no relationship id. Address the refresh event only to its owner.
+    const context = await store.getRelationshipContext(userId);
+    if (context?.relationship) emit({ ...saved, relationshipId: context.relationship.id }, "assistant.updated", userId);
+  }
   // Channel adapters (iMessage) call the same domain code as the HTTP routes above.
-  router.assistant = { createSession, appendTurn, confirmShare, output, postNote, session: (userId, id) => owned(store, id, userId) };
+  router.assistant = { createSession, appendTurn, confirmShare, output, postNote, notifyNote, session: (userId, id) => owned(store, id, userId) };
   return router;
 }

@@ -115,7 +115,10 @@ export function createApiApp({ store, mediator: rawMediator, production = false,
     // No phone, browser or iMessage to reach: the due reminder is said in Just me instead, so it still shows (QA round 6).
     const language = normalizeLanguage((await store.getUserById(reminder.ownerUserId))?.language);
     const title = String(reminder.title || "").slice(0, 120);
-    await assistantRouter.assistant.postNote(reminder.ownerUserId, { language, text: localText(language, `到点提醒：「${title}」`, `Reminder: "${title}"`, `Recordatorio: «${title}»`) });
+    const userId = reminder.ownerUserId;
+    const saved = await assistantRouter.assistant.postNote(userId, { language, mainConversation: true, deferNotification: true, text: localText(language, `到点提醒：「${title}」`, `Reminder: "${title}"`, `Recordatorio: «${title}»`) });
+    if (!saved) throw new Error("Could not write the in-app reminder.");
+    return () => assistantRouter.assistant.notifyNote(userId, saved);
   } });
 
   // Daily question and celebration cards at a sensible local hour, so they reach both partners by push (not with an injected

@@ -459,7 +459,6 @@ export function createReminderService({ store, sendPush, publicKey = "", enabled
           const phones = nativeOn && preference?.enabled !== false ? (await owned(db, "nativePushDevices", reminder.ownerUserId)).filter(reachablePhone) : [];
           if (!devices.length && !phone && !phones.length) {
             undelivered.push(reminder);
-            await update(db, "reminders", reminder, { lastEnqueuedDueAt: reminder.dueAt, lastUndeliveredDueAt: reminder.dueAt, ...(reminder.frequency === "weekly" ? { dueAt: nextWeeklyOccurrence(reminder.occurrenceOriginalDueAt || reminder.dueAt, reminder.timezone, current, reminder.localTime), occurrenceOriginalDueAt: null } : {}) });
             continue;
           }
           // One job per channel and occurrence; the channel suffix keeps a failure or retry on one from touching the other.
@@ -495,10 +494,38 @@ export function createReminderService({ store, sendPush, publicKey = "", enabled
         }
         return selected;
       });
-      for (const reminder of undelivered) await Promise.resolve(onUndelivered?.(reminder)).catch(() => console.error("An in-app reminder note will not be retried."));
-      if (unconfigured) return { configured: false, imessageConfigured: false, nativeConfigured: false, claimed: 0, accepted: 0, failed: 0, cancelled: 0, undelivered: undelivered.length };
+      let inAppPosted = 0, inAppRetries = 0;
+      for (const pending of undelivered) {
+        const started = performance.now();
+        const taskId = createHash("sha256").update(`reminder-note:${pending.id}:${pending.scheduleVersion}:${pending.dueAt}`).digest("hex").slice(0, 24);
+        const report = (step, errorType) => console.log("operation_diagnostic", JSON.stringify({ version: process.env.RENDER_GIT_COMMIT || process.env.BUILD_COMMIT || "local", step: `reminder.in_app.${step}`, elapsedMs: Math.round(performance.now() - started), taskId, ...(errorType ? { errorType } : {}) }));
+        if (onUndelivered) report("start");
+        let note;
+        try {
+          note = await store.transaction(LOCK, async (db) => {
+            const reminder = await db.getRelationshipRecordForUser("reminders", pending.id, pending.ownerUserId);
+            if (!reminder || reminder.dueAt !== pending.dueAt || reminder.scheduleVersion !== pending.scheduleVersion ||
+                reminder.lastEnqueuedDueAt === reminder.dueAt || !await authorizeReminder(db, reminder)) return null;
+            // Both stores join nested writes to this transaction. An interrupted post leaves the occurrence due.
+            const notify = await onUndelivered?.(reminder);
+            const dueAt = reminder.dueAt;
+            const saved = await update(db, "reminders", reminder, { lastEnqueuedDueAt: dueAt, lastUndeliveredDueAt: dueAt, ...(reminder.frequency === "weekly" ? { dueAt: nextWeeklyOccurrence(reminder.occurrenceOriginalDueAt || dueAt, reminder.timezone, now(), reminder.localTime), occurrenceOriginalDueAt: null } : {}) });
+            if (!saved) throw new Error("Could not mark the in-app reminder.");
+            return { notify };
+          });
+        } catch {
+          inAppRetries += 1;
+          report("waiting_to_retry", "storage_write_failed");
+          continue;
+        }
+        if (!note) { if (onUndelivered) report("skipped"); continue; }
+        inAppPosted += 1;
+        if (onUndelivered) report("committed");
+        if (typeof note.notify === "function") await note.notify().catch(() => report("refresh_failed", "event_unavailable"));
+      }
+      if (unconfigured) return { configured: false, imessageConfigured: false, nativeConfigured: false, claimed: 0, accepted: 0, failed: 0, cancelled: 0, undelivered: inAppPosted, ...(inAppRetries ? { inAppRetries } : {}) };
       // `configured` keeps meaning browser push (scripts/run-reminders.mjs relies on it); the iMessage sender is reported separately.
-      const result = { configured: pushOn, imessageConfigured: typeof sendIMessage === "function", nativeConfigured: nativeOn, claimed: claims.length, accepted: 0, failed: 0, cancelled: 0 };
+      const result = { configured: pushOn, imessageConfigured: typeof sendIMessage === "function", nativeConfigured: nativeOn, claimed: claims.length, accepted: 0, failed: 0, cancelled: 0, ...(inAppRetries ? { inAppRetries } : {}) };
       // Small parallel groups keep every provider timeout inside its persisted lease.
       for (let offset = 0; offset < claims.length; offset += 5) {
         await Promise.all(claims.slice(offset, offset + 5).map(async (job) => {
