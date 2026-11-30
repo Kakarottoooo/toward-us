@@ -212,6 +212,7 @@ function AccountPrototype() {
   useEffect(() => { try { localStorage.setItem("toward-us.language", language); } catch { /* keep the selection for this visit */ } document.documentElement.lang = languageTag(language); document.title = pageTitle(language); }, [language]);
   useEffect(() => {
     const returning = restoreSignInNavigation();
+    const oauth = returning || signInReturn ? import("./operationDiagnostics").then(m => m.resumeOAuth()).catch(() => null) : null;
     if (returning) {
       const view = new URLSearchParams(location.search).get("view");
       if (view === "membership" || view === "referrals") setSettingsPage(view);
@@ -247,8 +248,16 @@ function AccountPrototype() {
       // An invitation-code sign-up shows its referral card on the sign-in screen from the first frame.
       if (referralCode()) await SignupReferral.preload();
       setScreen(first);
+      void oauth?.then(span => {
+        if (state.user) { span?.report("accepted"); span?.accountVisible(); }
+        else if (signInReturn === "cancelled") span?.report("cancelled");
+        else span?.report("failed", "not_accepted");
+      });
       if (state.user) { void restoreNativePush(); void restoreWebPush(); void connectHomeWidget(); if (state.pairing?.status === "active" && state.user.aiConsentAt) void import("./features/moments/photoAlbum").then((album) => album.autoSyncAlbum(language)).catch(() => {}); }
-    }).catch(() => setScreen(signInReturn ? "auth" : "identity-error"));
+    }).catch(error => {
+      void oauth?.then(span => span?.failure(error));
+      setScreen(signInReturn ? "auth" : "identity-error");
+    });
     listenNativePushTaps();
     listenNativeInviteLinks();
     registerAppWorker();
@@ -617,22 +626,31 @@ function AuthScreen({ autoProvider, onAutoCancel, initialError, mode, onModeChan
   const finish = () => { submitting.current = false; setWorking(null); setBusy(false); };
   const social = async (provider: SignInProvider) => {
     if (!begin(provider)) return;
+    const diagnostic = import("./operationDiagnostics").then(m => m.beginOAuth()).catch(() => null);
     let redirecting = false;
     try {
       const result = await startProviderSignIn(provider, {
         adultConfirmed, installId: referralInstallId(), referralCode: ref || undefined, partnerInviteCode: inviteCode() || undefined, language,
       });
-      if (result === "redirect") { redirecting = true; return; }
-      if (result === "success") { await onAuth(await api("/api/auth/me")); return; }
+      if (result === "redirect") { redirecting = true; void diagnostic.then(d => d?.report("waiting_for_user")); return; }
+      if (result === "success") {
+        await onAuth(await api("/api/auth/me"));
+        void diagnostic.then(d => { d?.report("accepted"); d?.accountVisible(); });
+        return;
+      }
+      void diagnostic.then(d => result === "cancelled" ? d?.report("cancelled") : d?.report("failed", "not_accepted"));
       if (result === "adult_required" || result === "referral_ineligible") onModeChange("register");
       if (result === "referral_ineligible") setIneligible(true);
       if (result === "link_required") { setPassword(""); onModeChange("login"); }
       setProviderError(result);
     } catch (error) {
+      void diagnostic.then(d => d?.failure(error));
       const status = (error as { status?: number }).status;
       if (status === 503) setProviderCheck(last => last + 1);
       setProviderError(!navigator.onLine ? "offline" : status === 503 ? "unavailable" : status === 429 ? "throttled" : "failed");
-    } finally { if (!redirecting) finish(); }
+    } finally {
+      if (!redirecting) { void diagnostic.then(d => d?.clear()); finish(); }
+    }
   };
   // A provider chosen on the welcome screen starts as soon as this screen knows providers are available.
   const autoStarted = useRef(false);
@@ -649,9 +667,21 @@ function AuthScreen({ autoProvider, onAutoCancel, initialError, mode, onModeChan
   }, []);
   const submit = async () => {
     if (!begin("email")) return;
+    const diagnostic = import("./operationDiagnostics").then(m => m.startOperation(mode === "login" ? "login" : "register")).catch(() => null);
     try { const state = await api<{ user: User; pairing: Pairing | null; code?: string; error?: string }>(mode === "login" ? "/api/auth/login" : "/api/auth/register", { method: "POST", body: JSON.stringify(mode === "login" ? { email, password, language, ...(emailCode === null ? {} : { emailCode }) } : { name, email, password, adultConfirmed, language, ...(inviteCode() ? { partnerInviteCode: inviteCode() } : {}), installId: referralInstallId(), ...(ref ? { referralCode: ref } : {}) }) });
-      if (state.code === "verify_email") { setEmailCode(""); setNotice(state.error || ""); } else await onAuth(state); }
-    catch (error) { if (ref && (error as { code?: string }).code === "referral_ineligible") { setIneligible(true); setNotice(localized(language, "这次注册无法获得邀请奖励。你仍可不使用邀请创建账号。", "This registration is ineligible for referral rewards. You can still create an account without the invitation.", "Este registro no cumple los requisitos de la invitación. Aún puedes crear una cuenta sin ella.")); } else setNotice(error instanceof TypeError ? inviteNetworkMessage(language) : accountError((error as Error).message, language)); } finally { finish(); }
+      if (state.code === "verify_email") {
+        void diagnostic.then(d => d?.report("waiting_for_user"));
+        setEmailCode(""); setNotice(state.error || "");
+      } else {
+        void diagnostic.then(d => d?.report("accepted"));
+        await onAuth(state);
+        void diagnostic.then(d => d?.accountVisible());
+      }
+    } catch (error) {
+      void diagnostic.then(d => d?.failure(error));
+      if (ref && (error as { code?: string }).code === "referral_ineligible") { setIneligible(true); setNotice(localized(language, "这次注册无法获得邀请奖励。你仍可不使用邀请创建账号。", "This registration is ineligible for referral rewards. You can still create an account without the invitation.", "Este registro no cumple los requisitos de la invitación. Aún puedes crear una cuenta sin ella.")); }
+      else setNotice(error instanceof TypeError ? inviteNetworkMessage(language) : accountError((error as Error).message, language));
+    } finally { finish(); }
   };
   // Instead of the old password, a six-digit code sent to the account's mailbox can confirm the link.
   const [linkCode, setLinkCode] = useState("");

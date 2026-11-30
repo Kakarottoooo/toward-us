@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import express from "express";
 import { internalBearerStatus } from "./reminder-router.mjs";
+import { logOperationDiagnostic } from "./timing.mjs";
+import operations from "../shared/operation-diagnostics.json" with { type: "json" };
 
 const DAY = 86_400_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -85,6 +87,21 @@ export function createAppMetricsRouter({ store, adminToken = () => process.env.P
     const record = diagnosticRecord(req.body);
     if (!record) return res.status(400).json({ error: "invalid_crash_summary" });
     await store.createAppCrashSummary(record);
+    res.status(204).end();
+  });
+
+  router.post("/app-metrics/operation", limitIntake, (req, res) => {
+    const row = req.body;
+    if (!hasOnlyKeys(row, ["version", "step", "elapsedMs", "taskId", "errorType"]) ||
+      typeof row.version !== "string" || !/^[a-f0-9]{40}$/.test(row.version) ||
+      typeof row.taskId !== "string" || !UUID.test(row.taskId) ||
+      !Number.isInteger(row.elapsedMs) || row.elapsedMs < 0 || row.elapsedMs > 900_000 ||
+      typeof row.step !== "string") return res.status(400).end();
+    const [flow, phase, extra] = row.step.split(".");
+    if (extra !== undefined || !operations.flows.includes(flow) || !operations.stages.includes(phase) ||
+      (phase === "failed" ? !operations.errors.includes(row.errorType) : "errorType" in row)) return res.status(400).end();
+    // No session, user agent, address, request payload or URL is included in the operation record.
+    logOperationDiagnostic(row);
     res.status(204).end();
   });
 

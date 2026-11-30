@@ -1,3 +1,18 @@
+import { randomUUID } from "node:crypto";
+
+export function logOperationDiagnostic(row) {
+  console.log("operation_diagnostic", JSON.stringify(row));
+}
+
+export function operationDiagnostic(flow, taskId = randomUUID()) {
+  const started = performance.now();
+  const version = process.env.RENDER_GIT_COMMIT || process.env.BUILD_COMMIT || "local";
+  return (step, errorType) => logOperationDiagnostic({
+    version, step: `${flow}.${step}`, elapsedMs: Math.round(performance.now() - started),
+    taskId, ...(errorType ? { errorType } : {}),
+  });
+}
+
 // Production request timing for /api/ calls: which routes are slow, measured where users feel it. Logs only the method,
 // the route with every id blanked, and milliseconds, never user ids, emails, bodies or query strings.
 const ID = /\/(?:\d+|[0-9a-fA-F-]{8,}|[A-Za-z0-9_-]{20,}|[^/]*[@%][^/]*)(?=\/|$)/g;

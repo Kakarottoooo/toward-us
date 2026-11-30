@@ -3,6 +3,7 @@ import { createRelationshipRecord, canViewRecord } from "./relationship-domain.m
 import { validatePushSubscription } from "./push-delivery.mjs";
 import { announceInTogether, memberLanguage, togetherI18n } from "./together-domain.mjs";
 import { recordUsage } from "./usage.mjs";
+import { operationDiagnostic } from "./timing.mjs";
 
 // Every push opens the App with from=push, so the App can count an open (content-free, like all usage records).
 const fromPush = (url) => `${url}${String(url || "/").includes("?") ? "&" : "?"}from=push`;
@@ -496,9 +497,8 @@ export function createReminderService({ store, sendPush, publicKey = "", enabled
       });
       let inAppPosted = 0, inAppRetries = 0;
       for (const pending of undelivered) {
-        const started = performance.now();
         const taskId = createHash("sha256").update(`reminder-note:${pending.id}:${pending.scheduleVersion}:${pending.dueAt}`).digest("hex").slice(0, 24);
-        const report = (step, errorType) => console.log("operation_diagnostic", JSON.stringify({ version: process.env.RENDER_GIT_COMMIT || process.env.BUILD_COMMIT || "local", step: `reminder.in_app.${step}`, elapsedMs: Math.round(performance.now() - started), taskId, ...(errorType ? { errorType } : {}) }));
+        const report = operationDiagnostic("reminder.in_app", taskId);
         if (onUndelivered) report("start");
         let note;
         try {

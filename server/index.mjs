@@ -8,7 +8,7 @@ import { localEnvFile } from "./env-file.mjs";
 import { createMediator } from "./mediator.mjs";
 import { createPushDelivery } from "./push-delivery.mjs";
 import { createStore } from "./store.mjs";
-import { createRequestTiming } from "./timing.mjs";
+import { createRequestTiming, operationDiagnostic } from "./timing.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 // Local secrets (for example OPENAI_API_KEY for voice calls) live outside the repository, in a file only the owner edits.
@@ -27,7 +27,22 @@ const authLimits = testRegisterLimit > 0 ? { registerPerIp: { max: testRegisterL
 if (production && !process.env.TRUST_PROXY && !process.env.RENDER) console.warn("Auth limits: neither TRUST_PROXY nor RENDER is set, so clients are told apart by socket address only. Per-network caps are raised; set TRUST_PROXY to the proxy hop count if this host sits behind one.");
 const app = createApiApp({ store, mediator, production, requestTiming: createRequestTiming(), authLimits });
 // Catch up persisted jobs after a restart; external ticks wake sleeping hosts.
-const maintain = () => void app.locals.runMaintenance().catch(() => console.error("Reminder maintenance will retry on the next tick."));
+let maintenanceActive = null;
+const maintain = async () => {
+  if (maintenanceActive) { maintenanceActive("overlapping_tick", "previous_tick_running"); return; }
+  const report = operationDiagnostic("maintenance");
+  maintenanceActive = report;
+  report("start");
+  try {
+    const result = await app.locals.runMaintenance();
+    if (result.failed || result.inAppRetries) report("partially_complete", "delivery_retry_pending");
+    else report("complete");
+  } catch {
+    report("failed", "maintenance_unavailable");
+  } finally {
+    maintenanceActive = null;
+  }
+};
 maintain();
 // A host nothing ticks from outside (the founder's own dogfood server) still sends reminders, the evening daily question and
 // partner pushes on time. Runs are idempotent, so an external tick as well is harmless.

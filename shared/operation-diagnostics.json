@@ -1,0 +1,5 @@
+{
+  "flows": ["register", "login", "first_use", "private_reply", "oauth"],
+  "stages": ["start", "accepted", "waiting_for_user", "visible", "cancelled", "failed"],
+  "errors": ["network", "back_end", "rate_limited", "not_rendered", "not_accepted"]
+}

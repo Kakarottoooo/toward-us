@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft } from "@phosphor-icons/react";
 import { localized, type Language } from "../../i18n";
 import { KeyboardInput, MobileScroll, useKeyboard } from "../../mobile";
@@ -8,6 +8,7 @@ import { relationshipApi } from "../relationship/api";
 import { PartnerInvite } from "./PartnerInvite";
 import "./first-run.css";
 import { draftKey, readDraft, type Draft } from "./firstRunDraft";
+import type { Operation } from "../../operationDiagnostics";
 
 export { firstRunInProgress } from "./firstRunDraft";
 
@@ -27,6 +28,7 @@ export function FirstRun({ user, feedback, language, pairing, onPairingChange, o
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState(false);
   const [saving, setSaving] = useState(false);
+  const setupOperation = useRef<Promise<Operation | null> | null>(null);
   // The name given at sign-up is not asked again (QA round 4): those members start on the invite step, one step fewer. A name
   // the server made up ("我" for an empty one, an email's local part) is not theirs, so it is still asked (QA round 5).
   const named = user.nameSet !== false && Boolean(user.name.trim());
@@ -53,10 +55,13 @@ export function FirstRun({ user, feedback, language, pairing, onPairingChange, o
   const next = async () => {
     if (!draft || saving) return;
     keyboard.hide(); setError(false); setSaving(true);
+    const operation = import("../../operationDiagnostics").then(m => m.startOperation("first_use")).catch(() => null);
+    setupOperation.current = operation;
     try {
       await relationshipApi(endpoint, { method: "PUT", body: JSON.stringify({ preferredName: draft.name }), signal: AbortSignal.timeout(12000) });
       change({ ...draft, step: 3 });
-    } catch { setError(true); }
+      void operation.then(span => span?.report("waiting_for_user"));
+    } catch (error) { void operation.then(span => span?.failure(error)); setError(true); }
     finally { setSaving(false); }
   };
   const progress = draft && <nav className="first-run-progress" aria-label={t("设置进度", "Setup progress", "Progreso de configuración")}>
@@ -66,7 +71,13 @@ export function FirstRun({ user, feedback, language, pairing, onPairingChange, o
   const header = <div className="first-run-top">{!returning && progress}{feedback}</div>;
   const problem = t("暂时连不上 Ourever。检查网络后重试。", "Ourever couldn’t connect. Check your connection and try again.", "No se pudo conectar con Ourever. Comprueba tu conexión y vuelve a intentarlo.");
   if (draft?.step === 3) return <AiConsentScreen language={language} header={header}
-    onAgreed={at => { clear(); onAgreed(at); }} onDecline={() => { clear(); onDeclineAi(); }} />;
+    onAgreed={at => {
+      clear(); onAgreed(at);
+      void setupOperation.current?.then(span => { span?.report("accepted"); span?.afterRender("[data-testid=conversation-input]"); });
+    }} onDecline={() => {
+      clear(); onDeclineAi();
+      void setupOperation.current?.then(span => span?.report("cancelled"));
+    }} />;
   return <MobileScroll key={draft?.step} className="paper-screen first-run-screen"><main className="first-run">
     {header}
     {!draft ? <><p role="status">{error ? problem : t("正在打开…", "Opening…", "Abriendo…")}</p>
