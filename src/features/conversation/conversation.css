@@ -20,9 +20,7 @@
 @media (max-width: 879px) {
   .conversation-home .conversation-thread { padding-right: 56px; }
   .conversation-home:has(.floating-pet.is-left) .conversation-thread { padding-left: 56px; }
-  .conversation-home .floating-pet { right: 2px; width: 52px; }
-  .conversation-home .floating-pet.is-left { right: auto; left: 2px; }
-  .conversation-home .floating-pet-figure { width: 52px; height: 48px; }
+  .conversation-home .floating-pet { --pet-edge: 2px; --pet-width: 52px; --pet-figure-height: 48px; }
   .conversation-home .floating-pet-figure img { max-width: 52px; max-height: 48px; }
   .conversation-home .floating-pet-figure > svg { width: 32px; height: 32px; }
 }
@@ -385,13 +383,12 @@
 .conversation-new-below { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 3; min-height: 44px; padding: 0 18px; border: 0; border-radius: 999px; background: #252525; color: #fffdf8; font-size: 15px; font-weight: 650; box-shadow: 0 4px 14px rgba(0,0,0,.18); cursor: pointer; }
 
 /* Founder 11-26: the chat gets its width back. Messages use the same 16px margin on both sides; the "…" lives inside its
-   bubble or card instead of a 44px column beside it; the pet rests at the bottom of the stream (the end of the thread
-   leaves room for it) instead of a 56px gutter down the whole right side; the round feedback button stays out of the chat
+   bubble or card instead of a 44px column beside it; the end of the thread leaves room for the pet's default spot
+   instead of a 56px gutter down the whole right side; the round feedback button stays out of the chat
    unless it has a new reply to show (Feedback is in the menu). */
 @media (max-width: 879px) {
   .conversation-home .conversation-thread,
   .conversation-home:has(.floating-pet.is-left) .conversation-thread { padding-right: 16px; padding-left: 16px; padding-bottom: 84px; }
-  .conversation-home .floating-pet:not(.is-dragging) { top: auto !important; bottom: 6px; }
   .mobile-app-viewport:has(.conversation-home) > .feedback-launch:not(:has(small)) { display: none; }
 }
 .shared-reportable { grid-template-columns: minmax(0, 1fr); position: relative; }

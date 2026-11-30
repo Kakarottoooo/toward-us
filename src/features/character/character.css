@@ -26,12 +26,12 @@
 @media (prefers-reduced-motion: reduce) { .character-placeholder, .character-dot { animation: none; } }
 /* 小家伙 (11-06). In the chat it is small and off to one side, never across the top: the character stands on the screen by
  * itself (no box, circle crop or shadow behind it, as on 11-03), with Lv under its feet and a dot until you pet it today. */
-.floating-pet { position: absolute; right: 6px; z-index: 6; display: flex; flex-direction: column; align-items: center; width: 72px; padding: 0; border: 0; background: transparent; color: #8a5a12; font: inherit; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; transition: opacity .18s ease, transform .18s ease; }
-.floating-pet.is-left { right: auto; left: 6px; }
+.floating-pet { --pet-edge: 6px; --pet-width: 72px; --pet-figure-height: 64px; position: absolute; right: var(--pet-edge); z-index: 6; display: flex; flex-direction: column; align-items: center; width: var(--pet-width); padding: 0; border: 0; background: transparent; color: #8a5a12; font: inherit; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; transition: opacity .18s ease, transform .18s ease; }
+.floating-pet.is-left { right: auto; left: var(--pet-edge); }
 .floating-pet.is-dragging { cursor: grabbing; transition: none; }
 .floating-pet.is-away { opacity: 0; pointer-events: none; transform: scale(.8); }
 .floating-pet:focus-visible { outline: 2px solid var(--jian-blue); outline-offset: 2px; border-radius: 12px; }
-.floating-pet-figure { display: grid; place-items: end center; width: 72px; height: 64px; }
+.floating-pet-figure { display: grid; place-items: end center; width: var(--pet-width); height: var(--pet-figure-height); }
 .floating-pet-figure img { display: block; max-width: 72px; max-height: 64px; object-fit: contain; object-position: center bottom; background: transparent; box-shadow: none; -webkit-user-drag: none; pointer-events: none; }
 .floating-pet-figure > svg { width: 44px; height: 44px; padding: 8px; border-radius: 50%; background: rgba(226,168,77,.2); color: #c9913a; box-sizing: content-box; }
 .floating-pet small { margin-top: 1px; padding: 0 7px; border-radius: 999px; background: rgba(255,250,242,.86); font-size: 11px; font-weight: 800; line-height: 17px; }

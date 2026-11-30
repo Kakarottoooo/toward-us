@@ -9,6 +9,7 @@ import { Wardrobe } from "./Wardrobe";
 
 export type PetView = { outfit?: OutfitId | null; points: number; level: number; floor: number; next: number; mood: "happy" | "calm" | "sleepy"; pettedByMe: boolean; pettedByPartner: boolean; gains: Array<{ type: string; points: number; day: string }> };
 type Spot = { side: "left" | "right"; y: number };
+const clampFraction = (value: number) => Math.min(1, Math.max(0, value));
 
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const petImage = (character: Character | null) => character?.image && character.visible ? (!reducedMotion() && character.image.motion) || character.image.still : null;
@@ -23,36 +24,57 @@ export function FloatingPet({ userId, language, pet, character, onOpen }: { user
   const keyboard = useKeyboard();
   const spotKey = `pinky-pet-spot:${userId}`;
   const [spot, setSpot] = useState<Spot>(() => {
-    try { const saved = JSON.parse(localStorage.getItem(spotKey) || "null"); if ((saved?.side === "left" || saved?.side === "right") && typeof saved.y === "number") return saved; } catch { /* first time */ }
-    return { side: "right", y: 0.9 };
+    try {
+      const saved = JSON.parse(localStorage.getItem(spotKey) || "null");
+      if ((saved?.side === "left" || saved?.side === "right") && Number.isFinite(saved.y)) return { side: saved.side, y: clampFraction(saved.y) };
+    } catch { /* first time */ }
+    return { side: "right", y: 1 };
   });
   const [drag, setDrag] = useState<{ x: number; y: number } | null>(null);
   const [broken, setBroken] = useState(false);
-  const press = useRef<{ x: number; y: number; moved: boolean } | null>(null), moved = useRef(false);
-  const ref = useRef<HTMLButtonElement>(null);
-  const area = () => ref.current?.offsetParent?.getBoundingClientRect() || null;
-  const down = (event: ReactPointerEvent) => { press.current = { x: event.clientX, y: event.clientY, moved: false }; moved.current = false; ref.current?.setPointerCapture?.(event.pointerId); };
-  const move = (event: ReactPointerEvent) => {
-    const start = press.current, box = area();
-    if (!start || !box) return;
-    if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) return;
-    start.moved = moved.current = true;
-    setDrag({ x: event.clientX - box.left, y: event.clientY - box.top });
+  const press = useRef<{ id: number; x: number; y: number; grabX: number; grabY: number } | null>(null);
+  const moved = useRef(false);
+  const down = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    const button = event.currentTarget.getBoundingClientRect();
+    press.current = { id: event.pointerId, x: event.clientX, y: event.clientY, grabX: event.clientX - button.left, grabY: event.clientY - button.top };
+    moved.current = false;
+    event.currentTarget.setPointerCapture(event.pointerId);
   };
-  const up = () => {
-    const box = area();
-    if (press.current?.moved && drag && box) {
-      const next: Spot = { side: drag.x < box.width / 2 ? "left" : "right", y: Math.min(0.85, Math.max(0.1, drag.y / box.height)) };
+  const position = (event: ReactPointerEvent<HTMLButtonElement>): (Spot & { x: number }) | null => {
+    const start = press.current;
+    const area = event.currentTarget.offsetParent?.getBoundingClientRect();
+    if (!start || !area?.height || !area.width) return null;
+    return {
+      x: clampFraction((event.clientX - area.left - start.grabX) / area.width),
+      y: clampFraction((event.clientY - area.top - start.grabY) / area.height),
+      side: event.clientX < area.left + area.width / 2 ? "left" : "right",
+    };
+  };
+  const move = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const start = press.current;
+    if (start?.id !== event.pointerId || !moved.current && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) return;
+    moved.current = true;
+    setDrag(position(event));
+  };
+  const finish = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (press.current?.id !== event.pointerId) return;
+    const point = event.type === "pointerup" && moved.current && position(event);
+    if (point) {
+      const next: Spot = { side: point.side, y: point.y };
       setSpot(next);
       try { localStorage.setItem(spotKey, JSON.stringify(next)); } catch { /* private mode */ }
     }
     press.current = null; setDrag(null);
   };
   const image = broken && character?.visible ? character.image?.still || null : petImage(character);
-  // Measured in the message stream (QA round 8): the bottom stop keeps it off the composer and the call card.
-  const style = drag ? { left: drag.x - 36, top: drag.y - 40, right: "auto" } : { top: `max(4px, min(${spot.y * 100}%, calc(100% - 90px)))` };
-  return <button ref={ref} type="button" className={`floating-pet is-${spot.side} is-${pet.mood}${drag ? " is-dragging" : ""}${keyboard.visible ? " is-away" : ""}`} style={style}
-    onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onClick={() => { if (!moved.current) onOpen(); moved.current = false; }}
+  const style = {
+    top: `clamp(6px, ${(drag?.y ?? spot.y) * 100}%, calc(100% - var(--pet-figure-height) - 24px))`,
+    ...(drag && { left: `clamp(var(--pet-edge), ${drag.x * 100}%, calc(100% - var(--pet-width) - var(--pet-edge)))`, right: "auto" }),
+  };
+  return <button type="button" className={`floating-pet is-${spot.side} is-${pet.mood}${drag ? " is-dragging" : ""}${keyboard.visible ? " is-away" : ""}`} style={style}
+    onPointerDown={down} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}
+    onClick={(event) => { if (!moved.current || event.detail === 0) onOpen(); moved.current = false; }}
     aria-label={t(`我们的小家伙 Lv.${pet.level}，打开它的小窝`, `Our little one, Lv.${pet.level}. Open its room`, `Nuestro pequeño, Nv.${pet.level}. Abrir su cuarto`)} data-testid="floating-pet">
     <span className="floating-pet-figure" data-testid={image ? "couple-mascot" : undefined}>{image ? <span className="pet-dress"><img src={image} alt="" draggable={false} onError={() => setBroken(true)} /><OutfitLayer id={pet.outfit} /></span> : character?.image ? <PawPrint size={30} weight="fill" /> : <img src={defaultMascot} alt="" draggable={false} />}</span>
     <small>Lv.{pet.level}</small>
