@@ -169,7 +169,7 @@ test("agreement replay uses actual HTTP actions and independent authenticated ap
   assert.equal(result.evidence.approvalFlow.stages[4].agreement.approvedBy.length, 2);
   assert.equal(result.evidence.persisted[0].status, "active");
   assert.equal(result.evidence.persisted[0].effectiveAt.slice(0, 10), "2026-01-15", "HTTP handler inherits frozen case calendar");
-  assert.match(result.answer, /约定草稿/);
+  assert.match(result.answer, /Ourever 起草的约定/);
   assert.doesNotMatch(result.answer, /已生效/);
 });
 

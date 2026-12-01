@@ -7,6 +7,9 @@ export * from "../../server/claude-cli-client.mjs?native";
 import { usageListeners } from "../../server/claude-cli-client.mjs?native";
 
 let settings;
+const timedOutLookups = new Set();
+export const lookupTimedOut = (caseId) => timedOutLookups.has(caseId);
+
 export function configureCodexProduct({ directory, context, file, maxCalls, onStop }) {
   if (settings) throw Error("Product adapter already configured");
   const budget = createModelCallBudget({ file, context, maxCodexCalls: maxCalls, maxClaudeTurns: 1, onStop });
@@ -15,9 +18,10 @@ export function configureCodexProduct({ directory, context, file, maxCalls, onSt
 }
 
 const textOf = (content) => typeof content === "string" ? content : Array.isArray(content) ? content.map(part => part?.text || "").join("\n") : String(content ?? "");
+export const codexProductModel = () => process.env.EVAL_PRODUCT_MODEL || "gpt-5.6-sol";
 export function createClaudeCliClient({ model = "sonnet" } = {}) {
   // EVAL_PRODUCT_MODEL measures the product on another main model (11-26: the bare-ChatGPT rival runs the codex default).
-  const selected = model === "haiku" ? "gpt-5.6-luna" : process.env.EVAL_PRODUCT_MODEL || "gpt-5.6-sol";
+  const selected = model === "haiku" ? "gpt-5.6-luna" : codexProductModel();
   async function call({ input, instructions, schema, images, search, name, timeout }) {
     if (!settings) throw Error("Product budget must be configured before use");
     // Reject paid credentials and provider overrides without inspecting values.
@@ -31,6 +35,12 @@ export function createClaudeCliClient({ model = "sonnet" } = {}) {
         catch (error) { ticket.finish(error.stdout || "", error); throw error; }
       } }); }
     catch (error) {
+      const caseId = context.getStore()?.case;
+      // The app handles an unavailable public lookup. Preserve this case as pending without retrying the failed call.
+      if (name === "lookup" && error.code === "ETIMEDOUT" && caseId) {
+        timedOutLookups.add(caseId);
+        throw error;
+      }
       // Product fallback handlers must not retry an unavailable subscription/model.
       budget.state.stopped ||= "OpenAI product transport or structured output failed; no retry";
       budget.reserve("codex"); // Persists the stop and invokes the runner's checkpoint.

@@ -1,5 +1,5 @@
 // Exercises the existing UI's HTTP actions. The model is never granted either person's approval.
-export async function agreementFlow({ call, snapshot, me, partner, draft, initialAgreements = [] }) {
+export async function agreementFlow({ call, snapshot, me, partner, draft, initialAgreements = [], stopAfterSubmission = false }) {
   const stages = [], checks = [];
   const add = (name, ok) => checks.push({ stage: stages.at(-1)?.stage, name, ok: Boolean(ok) });
   const view = (record) => record ? { id: record.id, version: record.version, title: record.title, summary: record.summary,
@@ -14,6 +14,7 @@ export async function agreementFlow({ call, snapshot, me, partner, draft, initia
     add("发送后为待双方批准", sent.status === "awaiting_approvals" && !sent.effectiveAt && !sent.approvedBy?.length);
     add("双方审阅同一版本同一正文", peerSent?.version === sent.version && JSON.stringify(view(peerSent)) === JSON.stringify(view(sent)));
     if (!checks.every((check) => check.ok)) return { stages, checks, completed: false };
+    if (stopAfterSubmission) return { stages, checks, completed: true };
     const approve = (cookie) => call(`/together/agreements/${sent.id}/approve`, { version: sent.version, language: "zh" }, cookie);
     const first = (await approve(me.cookie)).result.agreement;
     stages.push({ stage: "first_approved", actor: "提出者", agreement: view(first) });

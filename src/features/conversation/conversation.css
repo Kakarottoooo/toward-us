@@ -37,6 +37,13 @@
 .conversation-message > span { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; color: #5d574f; font-size: 14px; font-weight: 600; }
 .conversation-message > span em { display: inline-flex; align-items: center; gap: 4px; font-style: normal; font-weight: 500; color: var(--jian-green); }
 .conversation-message p { margin: 0; white-space: pre-wrap; font-size: 16px; line-height: 1.7; }
+.conversation-web-sources { margin-top: 4px; font-size: 14px; }
+.conversation-web-sources summary { width: fit-content; min-height: 44px; line-height: 44px; padding-inline: 4px; color: var(--jian-blue); cursor: pointer; }
+.conversation-web-sources summary:focus-visible { outline: 2px solid var(--jian-blue); outline-offset: 2px; }
+.conversation-web-sources p { overflow-wrap: anywhere; font-size: 14px; }
+.reply-option { margin-top: 10px; padding: 10px 12px 5px; border: 1px solid rgba(37,37,37,.14); border-radius: 12px; }
+.reply-option header { margin-bottom: 4px; font-size: 14px; font-weight: 600; }
+.reply-option .card-secondary { min-height: 44px; margin-top: 4px; }
 .conversation-message.from-me { align-self: flex-end; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--jian-blue-soft); }
 .conversation-message.from-me > span { justify-content: flex-end; }
 .conversation-message.is-sending { opacity: .65; }

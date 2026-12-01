@@ -8,7 +8,7 @@ import { checkPlanConstraints } from "./plan-constraints.mjs";
 import { createWebTurn, pageUrls, webSourceText } from "./readonly-web.mjs";
 import { finishReply } from "./reply-contract.mjs";
 import { prefetchRecall, recallLookup, searchMemoryResults } from "./memory-search.mjs";
-import { citedReply } from "./conversation-recall.mjs";
+import { citedReply, conversationDay } from "./conversation-recall.mjs";
 import { randomUUID } from "node:crypto";
 import { agreementValues, audit, clean, decisionError, markCommitmentsForRenegotiation } from "./agreement-actions.mjs";
 import { buildMemoryContext } from "./memory-domain.mjs";
@@ -293,26 +293,32 @@ export async function continueTogetherTurn({ store, mediator, relationshipId, ac
   const name = (id) => members.find((member) => member.id === id)?.name || "";
   // Each open commitment says whose it is, so an answer to a check-in is recorded against the writer's own part only.
   const owner = (ownerType) => ownerType === "both" ? "both" : (membership?.members || []).find((member) => ownerType === `member_${String(member.role).toLowerCase()}`)?.user?.name || "";
-  const context = { ...built, messages: built.messages.map((item) => ({ ...item, from: item.role === "agent" ? "Ourever" : name(item.actorUserId), ...(item.answers ? { answers: item.answers.map((answer) => ({ from: name(answer.userId), text: answer.text })) } : {}) })), openCommitments: built.openCommitments.map((item) => ({ ...item, owner: owner(item.ownerType) })), sharedProfile: built.sharedProfile.map((item) => ({ ...item, about: item.about ? name(item.about) : "both" })), notTriedYet: await notTriedYet(store, actorUserId, "us").catch(() => []) };
+  const recentSources = new Map(built.messages.flatMap((item, index) => item.id !== message.id && item.role === "member" && item.kind === "text" && item.text
+    ? [[item.id, { channel: "us", conversationId: saved.conversation.id, messageId: item.id, citationKey: `shared-${index + 1}`, date: conversationDay(item.createdAt, timezone) }]] : []));
+  const context = { ...built, requestedBy: name(actorUserId), messages: built.messages.map((item) => ({
+    ...item, from: item.role === "agent" ? "Ourever" : name(item.actorUserId),
+    ...(recentSources.has(item.id) ? { sourceTag: `[recall:${recentSources.get(item.id).citationKey}]` } : {}),
+    ...(item.answers ? { answers: item.answers.map((answer) => ({ from: name(answer.userId), text: answer.text })) } : {}),
+  })), openCommitments: built.openCommitments.map((item) => ({ ...item, owner: owner(item.ownerType) })), sharedProfile: built.sharedProfile.map((item) => ({ ...item, about: item.about ? name(item.about) : "both" })), notTriedYet: await notTriedYet(store, actorUserId, "us").catch(() => []) };
   // Today in the writer's time zone, with its weekday, so "this Sunday" becomes the right date on the calendar (founder 11-06).
   const zone = await import("./reminder-service.mjs").then((module) => module.memberTimezone(store, actorUserId)).catch(() => null) || "UTC";
   const today = `${new Date().toLocaleDateString("en-CA", { timeZone: zone })} (${new Date().toLocaleDateString("en-US", { weekday: "long", timeZone: zone })})`;
   // Each member's own time zone (异地), so a plan to watch together can name the time on both sides.
   const zones = Object.fromEntries((await Promise.all(members.map(async (member) => [member.name, await import("./reminder-service.mjs").then((module) => module.memberTimezone(store, member.id)).catch(() => null)]))).filter(([, value]) => value));
-  const recalled = await prefetchRecall({ store, userId: actorUserId, channel: "us", excludeMessageId: message.id }, text).catch(() => null);
-  if (recalled) context.lookups = [recallLookup(recalled, text)];
+  const recalled = await prefetchRecall({ store, userId: actorUserId, channel: "us", timezone, excludeMessageId: message.id }, text).catch(() => null);
+  if (recalled) { context.lookups = [recallLookup(recalled, text)]; context.recallPreview = true; }
   const webTurn = createWebTurn({ reader: mediator.readonlyWeb, failures: saved.conversation.webFailures });
 
   let turn = await mediator.continueTogether({ ...context, today, ...(Object.keys(zones).length ? { timezones: zones } : {}), webSearch: Boolean(mediator.webSearch) }, language);
   // Real-world questions: look them up, then let the Agent answer once more with the findings. Searches never run twice.
-  const recallSources = recalled?.sources || [];
-  const searches = webTurn.results.length ? [] : (turn.actions || []).filter((action) => action.kind === "web_read" && action.text || action.kind === "web_search" && action.text && mediator.lookup || action.kind === "chat_search" && context.chatHistory.some((item) => item.id === action.targetId) || action.kind === "memory_search" && !recalled).slice(0, 3);
+  const recallSources = [...recentSources.values(), ...(recalled?.sources || [])];
+  const searches = webTurn.results.length ? [] : (turn.actions || []).filter((action) => action.kind === "web_read" && action.text || action.kind === "web_search" && action.text && mediator.lookup || action.kind === "chat_search" && context.chatHistory.some((item) => item.id === action.targetId) || action.kind === "memory_search").slice(0, 3);
   if (searches.length) {
     const web = searches.find((action) => ["web_search", "web_read"].includes(action.kind));
     progress(web ? "searching_web" : "searching_chats", web?.text || null);
     const sharedImport = async (id) => (await store.relationshipSnapshotForUser(actorUserId)).chatImports?.find((item) => item.id === id && item.relationshipId === relationshipId && item.visibility === "shared" && !item.archivedAt);
     const lookups = await Promise.all(searches.map(async (action) => action.kind === "memory_search"
-      ? await searchMemoryResults({ store, userId: actorUserId, channel: "us", excludeMessageId: message.id, query: action.text || "", date: action.date || "" }).then((result) => { recallSources.push(...result.sources); return recallLookup(result, action.text || action.date || ""); }).catch(() => ({ query: action.text, findings: "The search failed. Say the search failed, not that no record exists." }))
+      ? await searchMemoryResults({ store, userId: actorUserId, channel: "us", timezone, excludeMessageId: message.id, query: action.text || "", fallbackQuery: text, date: action.date || "" }).then((result) => { recallSources.push(...result.sources); return recallLookup(result, action.text || action.date || ""); }).catch(() => ({ query: action.text, findings: "The search failed. Say the search failed, not that no record exists." }))
       : action.kind === "chat_search"
       ? { query: `chat history ${action.text || ""} ${action.date || ""}`.trim(), findings: await sharedImport(action.targetId).then((record) => record ? searchImport(record, { query: action.text || "", date: action.date || "" }) : "Not available.").catch(() => "Not available.") }
       : action.kind === "web_read" ? { query: action.text, findings: action.text }
@@ -321,7 +327,7 @@ export async function continueTogetherTurn({ store, mediator, relationshipId, ac
     if (urls.length) context.webPages = await webTurn.read(urls);
     if (context.webPages) lookups.push({ query: "Public page verification", findings: "See context.webPages for observed public data." });
     progress("writing");
-    context.lookups = lookups;
+    context.lookups = lookups; context.recallPreview = false;
     turn = await mediator.continueTogether({ ...context, today, webSearch: true, lookups }, language);
   }
   let checked = checkPlanConstraints(turn.planConstraints, { context, reply: turn.reply });
@@ -354,13 +360,22 @@ export async function continueTogetherTurn({ store, mediator, relationshipId, ac
     const awaiting = outcome.awaiting || (outcome.waitingFor || []).map((name) => members.find((member) => member.name && member.name.toLowerCase() === String(name).toLowerCase())?.id).filter(Boolean);
     // Shared write receipts remain transaction-backed. A no-action answer cannot
     // claim it saved a memory merely because related context was retrieved.
-    const ownReply = made.length || outcome.draftAgreement ? outcome.reply : finishReply(outcome.reply, { request: text, language });
+    // A length limit may govern only one part of the answer. Keep the model's complete reply.
+    const ownReply = made.length || outcome.draftAgreement ? outcome.reply : finishReply(outcome.reply, { language });
     const cited = citedReply([ownReply, webSourceText(webTurn.results, language)].filter(Boolean).join("\n\n"), recallSources);
+    const agreement = outcome.draftAgreement && withoutDraftCitations(outcome.draftAgreement, (text) => {
+      const field = citedReply(text, recallSources);
+      for (const source of field.sources) {
+        if (cited.sources.length < 3 && !cited.sources.some((item) => item.messageId === source.messageId)) cited.sources.push(source);
+      }
+      return field.reply;
+    });
+    if (cited.sources.some(({ messageId }) => current.messages.some((line) => line.id === messageId && (line.removedAt || line.noAi)))) throw decisionError(409, "conversation_changed");
     await screenText(cited.reply, "output");
     const result = await appendTogetherMessage(tx, { relationshipId, actorUserId: null, userId: actorUserId, source, kind: "text", text: cited.reply, i18n: outcome.i18n || null, awaiting, refs: [...made, ...cited.sources.map((item) => ({ type: "conversation", id: item.messageId, ...item })), ...context.authorizedMemories.map(({ id, version }) => ({ type: "memory", id, version }))], replyTo: message.id });
     if (webTurn.results.length) result.conversation = await tx.updateRelationshipRecordForUser("togetherConversations", result.conversation.id, actorUserId, (draft) => { draft.webFailures = webTurn.failures; draft.version += 1; });
-    if (!outcome.draftAgreement) return result;
-    const conversation = await tx.updateRelationshipRecordForUser("togetherConversations", result.conversation.id, actorUserId, (draft) => { draft.draftAgreement = { ...outcome.draftAgreement, messageId: result.message.id, source: outcome.source, createdAt: new Date().toISOString() }; draft.version += 1; });
+    if (!agreement?.title || !agreement.summary || !agreement.terms.length) return result;
+    const conversation = await tx.updateRelationshipRecordForUser("togetherConversations", result.conversation.id, actorUserId, (draft) => { draft.draftAgreement = { ...agreement, messageId: result.message.id, source: outcome.source, createdAt: new Date().toISOString() }; draft.version += 1; });
     return { ...result, conversation };
   });
   // Actions and reply land together or not at all; if an action cannot be applied, say so instead of claiming it.
@@ -589,6 +604,15 @@ export async function announceAgreement(tx, { agreement, userId, language = null
   });
 }
 
+function withoutDraftCitations(draft, strip = (text) => citedReply(text).reply) {
+  return {
+    title: strip(draft.title),
+    summary: strip(draft.summary),
+    terms: (draft.terms || []).map(strip).filter(Boolean),
+    unresolvedPoints: (draft.unresolvedPoints || []).map(strip).filter(Boolean),
+  };
+}
+
 /** Light agreement path (decision #11): no shareable summaries required, but both principals must still approve the same
  * version. `values` lets a member edit the Agent's draft before sending it for approval. */
 export async function draftAgreementFromTogether(tx, { relationshipId, userId, values = null, source = "app", language = null }) {
@@ -597,7 +621,7 @@ export async function draftAgreementFromTogether(tx, { relationshipId, userId, v
   if (agreements.some((item) => item.status === "awaiting_approvals")) throw decisionError(409, "one_pending_agreement");
   const own = agreements.filter((item) => item.sourceTogetherId === conversation.id);
   if (!values && !conversation.draftAgreement) throw decisionError(409, "together_draft_required");
-  const fields = agreementValues(values || conversation.draftAgreement);
+  const fields = agreementValues(values || withoutDraftCitations(conversation.draftAgreement));
   // A change request moves the agreement back to "draft"; revising it keeps one history and bumps the version both must approve.
   const revisable = own.filter((item) => item.status === "draft").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   let agreement;

@@ -4,7 +4,7 @@ import { chatSignal } from "./chat-response.mjs";
 import { withoutScreenshotPreamble, screenshotTurnMessages } from "./screenshot-turn.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mediaDirectory } from "./media-dir.mjs";
-import { activityDraft, finishReply, joinSentences, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
+import { finishReply, joinSentences, renderReply, replyFormatRequirements, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
 import { prepareSourceReply } from "./source-reply.mjs";
 import { sourceChronology } from "./source-chronology.mjs";
 import { mkdir, readFile, writeFile, rm, copyFile } from "node:fs/promises";
@@ -17,6 +17,7 @@ import { photoFile, visiblePhoto } from "./photo-store.mjs";
 import { asAiUser, isAiLimit } from "./ai-budget.mjs";
 import { profileContext, scanBroughtChat } from "./profile.mjs";
 import { personFor } from "./people.mjs";
+import { terms } from "./memory-search.mjs";
 
 // Chat-history import: a member brings years of messages with their partner from another app so Pinky can help them see
 // their patterns. Guarantees live here; reading and interpreting is the model's job.
@@ -37,12 +38,22 @@ const FAMILY = /妈|爸|婆婆|公公|岳父|岳母|舅|姨|姑|叔|伯|爷|奶|
 // are the user's own.
 const LABELLED = /^\s*([^\s:：]{1,24})\s+(\d{1,2}:\d{2})\s*[:：]\s*(.+)$/;
 const SELF = /^(我|me|yo|i)$/i;
+const SCREENSHOT_CLOCK = /^(?:(?:[01]?\d|2[0-3])[:：][0-5]\d|(?:0?[1-9]|1[0-2])[:：][0-5]\d\s*[ap]\.?\s*m\.?|(?:凌晨|早上|上午|中午|下午|晚上)\s*(?:0?[1-9]|1[0-2])[:：][0-5]\d)$/iu;
 export function splitLabeledLines(messages) {
   return messages.flatMap((message) => {
     const lines = String(message.text || "").split(/\n+/).map((line) => line.trim()).filter(Boolean);
-    const labelled = lines.filter((line) => LABELLED.test(line));
-    if (labelled.length < 2 || labelled.length < lines.length * 0.6) return [message];
-    return labelled.map((line) => { const [, name, time, text] = line.match(LABELLED); return { mine: SELF.test(name), name: SELF.test(name) ? null : name, time, text }; });
+    const labelled = [];
+    for (const line of lines) {
+      const match = line.match(LABELLED);
+      if (match) {
+        const [, name, time, text] = match;
+        const mine = SELF.test(name);
+        labelled.push({ mine, name: mine ? null : name, time, text });
+      } else if (labelled.length) {
+        labelled.at(-1).text += "\n" + line;
+      }
+    }
+    return labelled.length >= 2 && labelled.length >= lines.length * 0.6 ? labelled : [message];
   });
 }
 /** A chat name that is a relative or a group rather than someone the user may be dating. */
@@ -63,7 +74,76 @@ const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 const clean = (value, limit) => typeof value === "string" ? value.trim().replace(/\0/g, "").slice(0, limit) : "";
 const activePair = (context) => context?.relationship.status === "active" && context.members.length === 2;
 const day = (at) => at ? at.slice(0, 10) : null;
+const screenshotTimeLabel = (message) => message.screenshotTime ? "[message time shown: " + message.screenshotTime + "] " : "";
+
+const followupSourceGuidance = "Use the current request to choose among separate screenshot sources. When the current turn refers back implicitly, use the user's immediately preceding focus to identify the source. A clear change of topic, name, or quote in the current request takes priority. Use only original messages for facts. Do not infer chronology from the order of uploads or convert relative dates in undated screenshots into calendar dates. If the evidence cannot identify a source and the answers differ, ask one brief question that distinguishes them, with no candidate answers.";
+const agreementGuidance = "For what applies now or an action based on it, compare related exchanges for the same arrangement. Use the original message chronology and what both actually confirmed. A later suggestion alone does not supersede an agreement. If incompatible confirmations cannot be ordered from the source, ask which applies before recommending or scheduling either one. Name the conflicting choices in the question so the user can choose without opening the screenshots.";
+const quotedAgreementGuidance = "Source 1 contains the user's exact reference. For a question about that specific exchange, answer from it. " + agreementGuidance;
+const messageText = (text) => String(text || "").replace(/\s+/gu, " ").trim();
+const quotedPhrases = (text) => Array.from(String(text || "").matchAll(/“([^”]+)”|「([^」]+)」|『([^』]+)』|«([^»]+)»|"([^"]+)"|‘([^\n]+?)’(?!\p{Script=Latin})/gu),
+  (match) => match.slice(1).find(Boolean));
+const quoteMatchText = (text) => messageText(text).normalize("NFKC").toLocaleLowerCase().replace(/[‘’]/gu, "'");
+const screenshotQuotePatterns = (question) => quotedPhrases(question)
+  .map((quote) => quoteMatchText(quote).replace(/^\p{P}+|\p{P}+$/gu, "").trim())
+  .filter((quote) => (quote.match(/[\p{L}\p{N}]/gu) || []).length >= 6)
+  .map((quote) => {
+    const literal = quote.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const before = /^\p{Script=Latin}/u.test(quote) ? "(?<![\\p{L}\\p{N}])" : "";
+    const after = /\p{Script=Latin}$/u.test(quote) ? "(?![\\p{L}\\p{N}])" : "";
+    return new RegExp(before + literal + after, "u");
+  });
+const originalId = (message, index) => `${index}-${createHash("sha256").update(JSON.stringify([message.sender, message.at, message.screenshotTime, message.text])).digest("hex")}`;
+const originalSource = ({ importId, message, index }) => ({
+  channel: "import", conversationId: importId, messageId: originalId(message, index), date: day(message.at) || "",
+});
+
+// Only a complete, unambiguous quote from the transcript shown to the model earns an original-message link.
+export function quotedImportSources(reply, originals) {
+  if (!originals?.length || !reply) return [];
+  const quotes = new Set([messageText(reply), ...quotedPhrases(reply).map(messageText)]);
+  return originals.filter(({ message }) => quotes.has(messageText(message.text))).slice(0, 3).map(originalSource);
+}
+
+// Keep the opening context, but use a small evidence budget for excerpts that match the current question.
+function laterImportLines(messages, lines, outside, question) {
+  if (outside >= messages.length) return [];
+  const words = terms(question).slice(0, 48);
+  if (!words.length) return [];
+  const counts = new Map(), matches = [];
+  for (const [index, message] of messages.entries()) {
+    const text = `${message.at || ""} ${message.text}`.toLocaleLowerCase();
+    const found = words.filter((word) => text.includes(word));
+    for (const word of found) counts.set(word, (counts.get(word) || 0) + 1);
+    if (index >= outside && found.length && lines[index].length < 2400) matches.push({ index, found });
+  }
+  const rare = Math.max(1, Math.floor(messages.length / 4));
+  const ranked = matches.map(({ index, found }) => ({ index, score: found.reduce((sum, word) => {
+    const count = counts.get(word);
+    return count <= rare ? sum + Math.log(messages.length / count) : sum;
+  }, 0) })).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || b.index - a.index);
+  const selected = new Set();
+  let remaining = 2400;
+  const add = (index) => {
+    if (index < outside || index >= lines.length || selected.has(index) || lines[index].length + 2 > remaining) return;
+    selected.add(index);
+    remaining -= lines[index].length + 2;
+  };
+  const anchors = ranked.slice(0, 3);
+  for (const { index } of anchors) add(index);
+  for (const { index } of anchors) { add(index - 1); add(index + 1); }
+  return [...selected].sort((a, b) => a - b);
+}
 const norm = (name) => String(name || "").trim().toLocaleLowerCase();
+function mentionsImportParticipant(record, question) {
+  return record.people?.some(({ name, role }) => {
+    const label = norm(name).normalize("NFKC");
+    if (role !== "partner" || label.length < 2 || SELF.test(label)) return false;
+    // Chinese names do not need spaces on either side.
+    if (/^\p{Script=Han}+$/u.test(label)) return question.includes(label);
+    const literalName = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![\\p{L}\\p{N}])${literalName}(?![\\p{L}\\p{N}])`, "u").test(question);
+  });
+}
 
 /** What the owner (or, for a shared copy, both members) may read: never the parsed messages themselves. */
 export function importView(record) {
@@ -374,21 +454,20 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
         let text, copyableReply, screenshotOutcome = "answered";
         try {
           const usable = (answer) => typeof answer?.reply === "string" && (withoutScreenshotPreamble(answer.reply).trim() || answer.sendableDraft?.trim());
-          const answer = screenshotAdvice?.language === record.language && usable(screenshotAdvice) ? screenshotAdvice : await mediator.answerScreenshot({ question: request.text, names, ...(await knownAbout(record.ownerUserId, record.personId || null)), transcript: messages.map((message) => `${message.role === "me" ? "[you] " : "[partner] "}${line(message)}`).join("\n").slice(0, 40_000) }, record.language);
+          const answer = screenshotAdvice?.language === record.language && usable(screenshotAdvice) ? screenshotAdvice : await mediator.answerScreenshot({ question: request.text, names, ...(await knownAbout(record.ownerUserId, record.personId || null)), transcript: messages.map((message) => `${message.role === "me" ? "[you] " : "[partner] "}${screenshotTimeLabel(message)}${line(message)}`).join("\n").slice(0, 40_000) }, record.language);
           if (!usable(answer)) throw new Error("No substantive screenshot answer");
           // Asked for just the line to send: the draft alone, no analysis around it (wantsDraftOnly).
           // SKIP_SCREENSHOT_REWRITE=1 (measurement): no source-check/format-repair rewrite of the answer (11-26 research: rewriting
           // without an external signal often turns right answers wrong; here the check's source is the cheap transcript).
-          const reply = process.env.SKIP_SCREENSHOT_REWRITE === "1" || answer.free ? [withoutScreenshotPreamble(answer.reply).trim(), answer.sendableDraft?.trim()].filter(Boolean).join("\n\n") : await prepareSourceReply(wantsDraftOnly(request.text) && answer.sendableDraft?.trim() ? "" : withoutScreenshotPreamble(answer.reply).trim(), { sendableDraft: answer.sendableDraft, activityDescription: answer.activityDescription, request: request.text, language: record.language,
+          const body = withoutScreenshotPreamble(answer.reply).trim();
+          const draft = renderReply({ sendableDraft: answer.sendableDraft, activityDescription: answer.activityDescription });
+          const sendLine = draft && replyFormatRequirements(request.text).sentences === 1 ? joinSentences(draft, record.language) : null;
+          const deliveredDraft = sendLine || draft;
+          const reply = process.env.SKIP_SCREENSHOT_REWRITE === "1" || answer.free ? [body, deliveredDraft].filter(Boolean).join("\n\n") : await prepareSourceReply(wantsDraftOnly(request.text) && draft ? "" : body, { sendableDraft: deliveredDraft, request: request.text, language: record.language,
             sources: [{ kind: "image_transcript", text: messages.map((message) => `${message.role} | ${message.sender} | ${message.at?.slice(0, 19).replace("T", " ") || "time not shown"}\n${message.text}`).join("\n\n") + sourceChronology(messages) }], context: { names }, mediator, check: false });
-          // One line asked for and the model gave the message to send separately: that message is the answer, all of it, as
-          // one sentence (QA 11-26: cutting it to its first full stop dropped the apology bare ChatGPT gave). Otherwise the
-          // reply keeps only its first sentence, dropping unasked commentary (11-15).
-          const sendLine = wantsOneSentence(request.text) && activityDraft(answer)?.trim();
-          // The light coach's free-text answer is kept whole (h4light 11-27: "帮我回一句" was cut to half a sentence).
-          text = sendLine ? joinSentences(sendLine, record.language) : finishReply(reply, { request: request.text, language: record.language, formatChecked: Boolean(answer.free) });
-          const draft = activityDraft(answer)?.trim();
-          if (draft && (text === draft || text.endsWith(`\n\n${draft}`))) copyableReply = draft;
+          // A limit on the draft must not erase the separate answer to the screenshot question.
+          text = (!body && sendLine) || finishReply(reply, { request: request.text, language: record.language, formatChecked: Boolean(answer.free || body && draft) });
+          if (deliveredDraft && (text === deliveredDraft || text.endsWith(`\n\n${deliveredDraft}`))) copyableReply = deliveredDraft;
         } catch (error) {
           screenshotOutcome = "error";
           text = isAiLimit(error) ? error.message : say(record.language, "截图已经读好了，但这次没能回答你的问题。你可以在这里再问一次，不用重新上传。", "I've read the screenshots, but couldn't answer your question this time. Ask again here; you don't need to upload them again.", "Ya leí las capturas, pero esta vez no pude responder tu pregunta. Vuelve a preguntar aquí; no hace falta subirlas de nuevo.");
@@ -461,8 +540,7 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
     // 11-26 ChatGPT comparison. SCREENSHOT_ONE_CALL=0 switches to the separate call for measurement.
     const oneCall = process.env.SCREENSHOT_ONE_CALL !== "0";
     // Coach mode (default since 11-27; COACH_SCREENSHOT=0 turns it off): the main model answers from the screenshots
-    // themselves in free text under the light coach brief, while the transcript for storage is read separately. Its answer
-    // is not rewritten (answer.free).
+    // themselves under the light coach brief, while the transcript for storage is read separately. Its answer is not rewritten.
     const coach = question && process.env.COACH_SCREENSHOT !== "0" && mediator.coachScreenshot
       ? (async () => mediator.coachScreenshot({ paths: photos.map(photoFile), question, language, names: { me: user.name, partner: say(language, "TA", "Partner", "Pareja") }, known: (await knownAbout(user.id, null)).known }))().catch(() => null)
       : null;
@@ -473,31 +551,188 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
       console.warn("[screenshots] read-and-answer failed; reading only:", String(error?.message || error).slice(0, 120));
       return mediator.readScreenshots({ paths: photos.map(photoFile), schema: screenshotSchema, language });
     });
-    const messages = splitLabeledLines(result?.messages || []).filter((message) => clean(message.text, 4000)).map((message) => ({ at: null, sender: message.mine ? user.name || "Me" : clean(message.name, 60) || say(language, "TA", "Partner", "Pareja"), fromMe: message.mine, text: clean(message.text, 4000), media: false }));
+    const messages = splitLabeledLines(result?.messages || []).filter((message) => clean(message.text, 4000)).map((message) => {
+      const screenshotTime = clean(message.time, 24);
+      // A screenshot clock is source evidence, not a dated timestamp for history statistics.
+      return {
+        at: null, ...(SCREENSHOT_CLOCK.test(screenshotTime) ? { screenshotTime } : {}),
+        sender: message.mine ? user.name || "Me" : clean(message.name, 60) || say(language, "TA", "Partner", "Pareja"),
+        fromMe: message.mine, text: clean(message.text, 4000), media: false,
+      };
+    });
     // One line from TA ("今天好冷啊") is the most common thing to ask about; it used to need two (use-case test, 11-08).
     if (!messages.length) throw fail(422, say(language, "这些截图里没有读到聊天内容。", "I could not read a conversation in these screenshots.", "No pude leer una conversación en estas capturas."));
     const other = messages.find((message) => !message.fromMe)?.sender || "";
     chatSignal()?.throwIfAborted();
     const coached = coach ? await coach : null;
-    const advice = typeof coached === "string" && coached.trim() ? { observations: [], uncertainties: [], reply: coached.trim(), sendableDraft: null, activityDescription: null, free: true } : result.advice;
+    const coachedParts = typeof coached === "string" ? { reply: coached.trim(), sendableDraft: null, activityDescription: null } : coached;
+    const advice = renderReply(coachedParts).trim() ? { ...coachedParts, free: true } : result.advice;
     return createImport(user, { platform: "screenshots", conversations: [{ id: "0", title: other, participants: [...new Set(messages.map((message) => message.sender))], messages }] }, { sessionId, language, messageId, screenshotAdvice: advice ? { ...advice, language } : null });
   }
   router.importScreenshots = importScreenshots;
 
-  // Legacy name shared with screenshot follow-ups. Pasted/exported chats are already readable before their report finishes.
-  // Keep the actual exchange scoped to its owner's session, not just the lossy pattern notes.
-  router.screenshotContext = async (userId, sessionId) => {
-    const record = (await store.listRelationshipRecordsForUser(COLLECTION, userId))
-      .filter((item) => item.ownerUserId === userId && item.visibility === "private" && !item.archivedAt && item.sessionId === sessionId && !item.sync)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-    if (!record) return null;
+  const readImportSource = async (record) => JSON.parse(await readFile(fileFor(record), "utf8").catch(() => "null"));
+
+  const readImportContext = async (record, question, excerptLimit = 40_000) => {
     const names = { me: record.people.find((person) => person.role === "me")?.name, partner: record.people.find((person) => person.role === "partner")?.name };
     // Transcription is already complete even while the separate report is running (or if that report later fails).
-    const source = names.me && names.partner && !record.rawDeleted ? JSON.parse(await readFile(fileFor(record), "utf8").catch(() => "null")) : null;
+    const source = names.me && names.partner && !record.rawDeleted ? await readImportSource(record) : null;
     // Reporting's 400-character line preview can omit the very words the user needs judged. Keep full lines here.
-    const full = source?.conversation?.messages.map((message) => `${message.sender === names.me ? "[you]" : message.sender === names.partner ? "[partner]" : "[other]"} ${message.at ? `${message.at.slice(0, 19).replace("T", " ")} ` : ""}${message.sender}: ${message.text || "[media]"}`).join("\n") || "";
-    const transcript = full ? full.slice(0, 40_000) + sourceChronology(source.conversation.messages.filter(message => full.slice(0, 40_000).includes(message.text))) : null;
-    return { status: transcript ? "ready" : record.status, names, transcript, truncated: full.length > 40_000 };
+    const messages = source?.conversation?.messages || [];
+    const lines = messages.map((message) => `${message.sender === names.me ? "[you]" : message.sender === names.partner ? "[partner]" : "[other]"} ${message.at ? `${message.at.slice(0, 19).replace("T", " ")} ` : screenshotTimeLabel(message)}${message.sender}: ${message.text || "[media]"}`);
+    const full = lines.join("\n");
+    const excerpt = full.slice(0, excerptLimit);
+    const visible = new Set();
+    let end = -1;
+    let outside = lines.length;
+    for (const [index, line] of lines.entries()) {
+      end += line.length + 1;
+      if (end > excerptLimit) { outside = index; break; }
+      visible.add(index);
+    }
+    const later = laterImportLines(messages, lines, outside, question);
+    for (const index of later) visible.add(index);
+    const candidates = new Map();
+    for (const index of visible) {
+      const message = messages[index];
+      const text = messageText(message.text);
+      if (text) candidates.set(text, candidates.has(text) ? null : { importId: record.id, message, index });
+    }
+    // A repeated quote outside the visible excerpt still makes the original ambiguous.
+    for (let index = outside; index < messages.length && candidates.size; index += 1) if (!visible.has(index)) candidates.delete(messageText(messages[index].text));
+    const originals = record.platform === "screenshots" ? [] : [...candidates.values()].filter(Boolean);
+    const truncated = full.length > excerptLimit;
+    const taggedIndices = new Set(truncated ? later : lines.length <= 12 ? visible : laterImportLines(messages, lines, 0, question));
+    const tags = new Map();
+    const sourceTags = [];
+    const nonce = randomBytes(6).toString("hex");
+    for (const original of originals) {
+      if (!taggedIndices.has(original.index)) continue;
+      const citationKey = `import-${nonce}-${sourceTags.length + 1}`;
+      sourceTags.push({ ...originalSource(original), citationKey });
+      tags.set(original.index, ` [recall:${citationKey}]`);
+    }
+    const outputLine = (index) => lines[index] + (tags.get(index) || "");
+    const initial = !truncated && tags.size ? lines.map((_line, index) => outputLine(index)).join("\n") : excerpt;
+    const extra = later.length ? `\n[Later matches from the same import; other messages were omitted]\n${later.map(outputLine).join("\n")}` : "";
+    const transcript = full ? initial + extra + sourceChronology(messages.filter((message) => excerpt.includes(message.text))) : null;
+    const citeOriginal = sourceTags.length ? "For an imported fact you use, add its [recall:...] tag after the statement so the app can show the original. Summarize when exact wording isn't needed. Keep tags outside text to send." : null;
+    return { context: { status: transcript ? "ready" : record.status, names, transcript, truncated, ...(citeOriginal ? { citeOriginal } : {}) }, originals, sourceTags };
+  };
+
+  const separateScreenshotContext = async (records, question, extraGuidance = "") => {
+    const candidates = records.slice(0, 3);
+    const read = await Promise.all(candidates.map((record) => readImportContext(record, question, 6000)));
+    const excerpts = [...new Set(read.map(({ context }) => context.transcript).filter(Boolean))];
+    if (excerpts.length < 2) return null;
+    const transcript = excerpts.map((part, i) => `[Separate screenshot source ${i + 1}; order here is not the order messages were sent]\n${part}`).join("\n\n");
+    return { context: { status: "ready", transcript,
+      truncated: records.length > candidates.length || read.some(({ context }) => context.truncated),
+      referenceGuidance: [followupSourceGuidance, extraGuidance].filter(Boolean).join(" ") }, originals: [], sourceTags: [] };
+  };
+
+  // Legacy name shared with screenshot follow-ups. Pasted/exported chats are readable before their report finishes.
+  router.screenshotContext = async (userId, sessionId, question, previousTurn = null) => {
+    const [latest, ...older] = (await store.listRelationshipRecordsForUser(COLLECTION, userId))
+      .filter((item) => item.ownerUserId === userId && item.visibility === "private" && !item.archivedAt && item.sessionId === sessionId && !item.sync)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    if (!latest) return null;
+    const latestRead = await readImportContext(latest, question);
+    const { context } = latestRead;
+    if (context.transcript && older.length) {
+      const normalizedQuestion = norm(question).normalize("NFKC");
+      const screenshots = [latest, ...older].filter((record) => record.platform === "screenshots" && !record.rawDeleted
+        && !["needs_people", "needs_choice"].includes(record.status));
+      const currentQuotes = screenshotQuotePatterns(question);
+      const previousQuotes = screenshotQuotePatterns(previousTurn?.text);
+      let screenshotSources;
+      const loadScreenshotSources = () => screenshotSources ??= Promise.all(screenshots.map(async (record) => {
+        const source = await readImportSource(record).catch(() => null);
+        return { record, messages: source?.conversation?.messages || [] };
+      }));
+      const matchingQuotes = async (patterns) => {
+        if (!patterns.length || screenshots.length < 2) return [];
+        const sources = await loadScreenshotSources();
+        return sources.filter(({ messages }) => messages.some(({ text }) => patterns.some((pattern) => pattern.test(quoteMatchText(text))))).map(({ record }) => record);
+      };
+      const relatedScreenshots = async (anchor, quoted) => {
+        const partners = new Set(anchor.people.filter(({ role }) => role === "partner").map(({ name }) => norm(name).normalize("NFKC")));
+        const sources = (await loadScreenshotSources())
+          .filter(({ record, messages }) => messages.length && record.people.some(({ role, name }) => role === "partner" && partners.has(norm(name).normalize("NFKC"))))
+          .map(({ record, messages }) => ({ record, words: new Set(terms(messages.map(({ text }) => text).join("\n").slice(0, 6000))) }));
+        // A quotation identifies an exchange, not necessarily the current version of its agreement.
+        // Without one, require multiple relevant query terms before bringing in a separate source.
+        const asked = new Set(terms(question).filter((word) => word.length >= 4 || /\p{Script=Han}/u.test(word)));
+        const anchorWords = quoted ? sources.find(({ record }) => record === anchor)?.words : null;
+        const relevant = new Set([...asked, ...(anchorWords || [])]);
+        const frequency = new Map();
+        for (const { words } of sources) for (const word of words) frequency.set(word, (frequency.get(word) || 0) + 1);
+        return sources.map(({ record, words }) => {
+          const matches = [...words].filter((word) => relevant.has(word));
+          const score = matches.reduce((total, word) => total + (asked.has(word) ? 2 : 1) / frequency.get(word), 0);
+          return { record, count: matches.length, score };
+        }).filter(({ record, count }) => quoted ? record !== anchor && count >= 1 : count >= 2)
+          .sort((a, b) => b.score - a.score).map(({ record }) => record);
+      };
+      // Look for a literal reference before limiting how many full transcripts reach either model.
+      const quoted = await matchingQuotes(currentQuotes);
+      if (quoted.length === 1) {
+        const [anchor] = quoted;
+        const related = await relatedScreenshots(anchor, true);
+        const comparison = related.length ? await separateScreenshotContext([anchor, ...related], question, quotedAgreementGuidance) : null;
+        if (comparison) return comparison;
+        const selected = await readImportContext(anchor, question);
+        if (selected.context.transcript) return selected;
+      } else if (quoted.length > 1) {
+        const alternatives = await separateScreenshotContext(quoted, question, "The quoted words occur in more than one screenshot. When asking which one, name a concrete topic from each matching exchange in the question so the user can choose without opening the screenshots.");
+        if (alternatives) return alternatives;
+      }
+      // The newest upload remains the default. An explicit participant can point to an older
+      // screenshot, but only if this private thread has exactly one matching readable candidate.
+      if (!mentionsImportParticipant(latest, normalizedQuestion)) {
+        const matches = older.filter((item) => item.platform === "screenshots" && !item.rawDeleted
+          && !["needs_people", "needs_choice"].includes(item.status) && mentionsImportParticipant(item, normalizedQuestion));
+        if (matches.length === 1) {
+          const selected = await readImportContext(matches[0], question);
+          if (selected.context.transcript) return selected;
+        }
+      }
+      if (previousTurn && latest.platform === "screenshots") {
+        const currentMatches = screenshots.filter((record) => mentionsImportParticipant(record, normalizedQuestion));
+        if (screenshots.length > 1 && currentMatches.length !== 1) {
+          const previousText = norm(previousTurn.text).normalize("NFKC");
+          const anchored = screenshots.filter((record) => record.screenshotMessageId === previousTurn.id || mentionsImportParticipant(record, previousText));
+          const priorQuoted = currentQuotes.length ? [] : await matchingQuotes(previousQuotes);
+          const alternatives = await separateScreenshotContext([...new Set([...priorQuoted, ...anchored, ...screenshots])], question);
+          if (alternatives) return alternatives;
+        }
+      }
+      if (!previousTurn && !currentQuotes.length && latest.platform === "screenshots" && screenshots.length > 1) {
+        const related = await relatedScreenshots(latest, false);
+        const comparison = related.length > 1 ? await separateScreenshotContext(related, question, agreementGuidance) : null;
+        if (comparison) return comparison;
+      }
+    }
+    if (context.transcript || latest.rawDeleted || !["needs_people", "needs_choice"].includes(context.status)) return latestRead;
+    // A pending upload does not replace the readable exchange from the same private session.
+    for (const record of older) {
+      if (record.rawDeleted || ["needs_people", "needs_choice"].includes(record.status)) continue;
+      const earlier = await readImportContext(record, question);
+      if (earlier.context.transcript) return { context: { ...context, earlier: { ...earlier.context, platform: record.platform, importedAt: record.createdAt } }, originals: earlier.originals, sourceTags: earlier.sourceTags };
+    }
+    return latestRead;
+  };
+
+  router.readOriginal = async (userId, sessionId, importId, messageId) => {
+    const record = await owned(store, importId, userId);
+    const unavailable = () => fail(404, "Original message not available.");
+    if (record.ownerUserId !== userId || record.visibility !== "private" || record.sessionId !== sessionId || record.archivedAt || record.rawDeleted || record.sync || record.platform === "screenshots") throw unavailable();
+    if (!/^\d+-[a-f0-9]{64}$/.test(messageId)) throw unavailable();
+    const index = Number(messageId.split("-")[0]);
+    const raw = await readFile(fileFor(record), "utf8").catch(() => "null");
+    const message = JSON.parse(raw)?.conversation?.messages?.[index];
+    if (!message?.text || originalId(message, index) !== messageId) throw unavailable();
+    return { sender: message.sender, text: message.text, at: message.at || null, timeLabel: message.screenshotTime || null };
   };
 
   const languageOf = (req) => ["zh", "en", "es"].includes(req.query.language || req.body?.language) ? req.query.language || req.body.language : ["zh", "en", "es"].includes(req.auth?.user?.language) ? req.auth.user.language : String(req.headers?.["accept-language"] || "").toLowerCase().match(/^\s*(zh|en|es)(?![a-z])/)?.[1] || "en";

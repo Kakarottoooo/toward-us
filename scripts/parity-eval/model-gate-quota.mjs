@@ -1,15 +1,21 @@
-import { readdirSync, statSync, openSync, fstatSync, readSync, closeSync, appendFileSync } from "node:fs";
+import { existsSync, readdirSync, statSync, openSync, fstatSync, readSync, closeSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
 // Inspect rate metadata only. Never emit session content or authentication files.
 export function primaryQuota(directory, home = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "sessions")) {
-  const year = new Date(performance.timeOrigin + performance.now()).toISOString().slice(0, 4);
-  const month = new Date(performance.timeOrigin + performance.now()).toISOString().slice(5, 7);
-  const root = join(home, year, month);
-  const files = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).flatMap(entry => {
-    const folder = join(root, entry.name);
-    return readdirSync(folder).filter(name => name.endsWith(".jsonl")).map(name => ({ path: join(folder, name), modified: statSync(join(folder, name)).mtimeMs }));
+  const now = new Date(performance.timeOrigin + performance.now());
+  const localMonth = now.getMonth(), localYear = now.getFullYear();
+  const monthPath = (year, month) => join(home, String(year), String(month + 1).padStart(2, "0"));
+  const previousLocal = new Date(localYear, localMonth, 0);
+  // Session logs can follow the host calendar, and a still-running chat writes to its original directory.
+  const roots = new Set([monthPath(now.getUTCFullYear(), now.getUTCMonth()), monthPath(localYear, localMonth),
+    monthPath(previousLocal.getFullYear(), previousLocal.getMonth())]);
+  const files = [...roots].filter(root => existsSync(root)).flatMap(root => {
+    return readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).flatMap(entry => {
+      const folder = join(root, entry.name);
+      return readdirSync(folder).filter(name => name.endsWith(".jsonl")).map(name => ({ path: join(folder, name), modified: statSync(join(folder, name)).mtimeMs }));
+    });
   }).sort((a, b) => b.modified - a.modified).slice(0, 10);
   const readings = [];
   for (const file of files) {

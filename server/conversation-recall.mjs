@@ -30,20 +30,28 @@ export async function conversationMessages(store, userId, channel, record) {
   return hideUnrevealedAnswers({ messages: structuredClone(messages) }, userId).messages;
 }
 
-export function conversationDay(at, timezone = "UTC") {
-  try { return new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(at)); }
-  catch { return ""; }
+export function conversationCalendar(timezone = "UTC") {
+  try {
+    const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
+    return (at) => {
+      const instant = new Date(at);
+      return Number.isFinite(instant.getTime()) ? formatter.format(instant) : "";
+    };
+  } catch { return () => ""; }
 }
+
+export const conversationDay = (at, timezone) => conversationCalendar(timezone)(at);
 
 // A bounded window replaces the stream in place; before/after cursors allow reading on without loading years into the UI.
 export async function locateConversation({ store, userId, channel, conversationId, messageId, date, timezone = "UTC", direction }) {
+  const localDay = conversationCalendar(timezone);
   if ((!messageId && !date) || date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || conversationDay(`${date}T12:00:00Z`) !== date)
-    || !conversationDay("2026-01-01T12:00:00Z", timezone) || direction && !["before", "after"].includes(direction)) {
+    || !localDay("2026-01-01T12:00:00Z") || direction && !["before", "after"].includes(direction)) {
     throw Object.assign(new Error("Invalid history location."), { statusCode: 400 });
   }
   const record = await readableConversation(store, userId, channel, conversationId);
   const all = await conversationMessages(store, userId, channel, record);
-  const index = all.findIndex((message) => messageId ? message.id === messageId : conversationDay(message.createdAt, timezone) === date);
+  const index = all.findIndex((message) => messageId ? message.id === messageId : localDay(message.createdAt) === date);
   if (index < 0) throw missing();
   const start = direction === "before" ? Math.max(0, index - 50) : direction === "after" ? index + 1 : Math.max(0, index - 10);
   const end = direction === "before" ? index : Math.min(all.length, start + 50);
@@ -56,8 +64,11 @@ export async function locateConversation({ store, userId, channel, conversationI
 export function citedReply(text, sources = []) {
   const selected = [];
   const reply = String(text || "").replace(/\[recall:([^\]\s]+)\]/g, (_marker, id) => {
-    const source = sources.find((item) => item.messageId === id);
-    if (source && !selected.some((item) => item.messageId === id) && selected.length < 3) selected.push(source);
+    const source = sources.find((item) => (item.citationKey || item.messageId) === id);
+    if (source && !selected.some((item) => item.messageId === source.messageId) && selected.length < 3) {
+      const { citationKey: _key, ...record } = source;
+      selected.push(record);
+    }
     return "";
   }).trim();
   return { reply, sources: selected };

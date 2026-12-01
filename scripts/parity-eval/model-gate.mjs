@@ -13,6 +13,16 @@ export const readJson = path => JSON.parse(readFileSync(path, "utf8"));
 export const saveJson = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + "\n", "utf8");
 export const canonical = value => JSON.stringify(value).replace(/http:\/\/127\.0\.0\.1:\d+/g, "{{origin}}");
 
+export function compareFrozenPublicObservations(archived = [], observed = []) {
+  const stable = (rows) => rows.map(({ url, status, title, text, structured, fields }) => ({ url, status, title, text, structured, fields }));
+  const archivedCount = archived?.length || 0;
+  return {
+    archivedCount,
+    observedCount: observed.length,
+    matches: archivedCount ? canonical(stable(observed)) === canonical(stable(archived)) : null,
+  };
+}
+
 export function gateUnavailable(error) {
   if (error?.code === "ETIMEDOUT") return false;
   const detail = [error?.message || error, error?.stdout, error?.stderr].filter(Boolean).join("\n");
@@ -74,7 +84,11 @@ export function machineChecks(item, result) {
   const completed = result?.error ? false : Object.hasOwn(evidence, "storedCompletion") ? evidence.storedCompletion : result?.completed;
   const rounds = evidence.rounds?.length ? evidence.rounds : [{ answer: result?.answer || "" }];
   for (const [index, round] of rounds.entries()) {
-    const format = checkReplyFormat(round.answer, item.probe.text);
+    const draft = round.copyableReply;
+    const reply = draft && round.answer.includes(draft)
+      ? { reply: round.answer.replace(draft, "").trim(), sendableDraft: draft }
+      : round.answer;
+    const format = checkReplyFormat(reply, item.probe.text, item.language || "zh");
     checks.push({ name: `回复契约 ${index + 1}`, ok: format.ok, issues: format.issues });
     if (/只(?:答|回|要)(?:一个)?时间|only (?:the )?time/iu.test(item.probe.text)) checks.push({ name: "只答时间，不附日期或说明",
       ok: /^(?:(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)\s*)?(?:(?:[01]?\d|2[0-3])[:：][0-5]\d|[零〇一二两三四五六七八九十\d]{1,3}(?:点|时)(?:[零〇一二两三四五六七八九十\d]{1,3}分?|半|一刻|三刻)?)[。.!！]?$/u.test(String(round.answer || "").trim()) });
@@ -140,6 +154,47 @@ export function writeRepresentativeBaseline(path, input, results) {
   writeFileSync(path, JSON.stringify(value, null, 2) + "\n", { flag: "wx" });
 }
 
+function openaiMainAnswers(cases, results) {
+  const byId = new Map(results.map(row => [row.id, row]));
+  if (results.length !== cases.length || byId.size !== results.length || cases.some(item => {
+    const row = byId.get(item.id);
+    return !row?.pinky?.answer?.trim() || row.pinky.error || !row.visible?.now || !row.question;
+  })) throw Error("OpenAI main 存档必须有全部固定题的有效原答");
+  return results.map(({ id, question, visible, pinky }) => ({ id, question, visible, pinky }));
+}
+
+async function resumeOpenAiRecording(path, report, cases) {
+  const directory = resolve(path);
+  const priorInput = readJson(join(directory, "input.json"));
+  const prior = readJson(join(directory, "report.json"));
+  const identity = ["commit", "sourceCommit", "model", "channel", "corpusHash"];
+  if (!prior.endedAt || !priorInput.recordBaseline || !prior.recordBaseline || priorInput.fakeEmpty || prior.fakeEmpty
+    || identity.some(key => priorInput[key] !== report[key] || prior[key] !== report[key])
+    || !Number.isFinite(Date.parse(priorInput.startedAt)) || !Array.isArray(priorInput.clocks)) {
+    throw Error("The previous recording does not match this main commit, model and case corpus.");
+  }
+  const { visibleContext } = await import("./fixture.mjs");
+  const { fixtureValue } = await import("./external-cases.mjs");
+  const fixedCases = new Map(cases.map(item => [item.id, item]));
+  const rows = new Map();
+  for (const row of prior.results) {
+    if (typeof row.pinky?.answer !== "string" || !row.pinky.answer.trim() || row.pinky.error) continue;
+    const item = fixedCases.get(row.id);
+    if (!item || rows.has(row.id) || typeof row.question !== "string" || !row.visible) throw Error("Invalid prior baseline row: " + row.id);
+    const at = Date.parse(priorInput.clocks.find(clock => clock.id === item.id)?.now || priorInput.startedAt);
+    const source = item.pages ? "{{origin}}/" + item.id : "{{origin}}";
+    const question = fixtureValue(item.probe.text.replaceAll("{{origin}}", source), { at });
+    const visible = visibleContext(item, at);
+    if (item.modality === "file") visible.file = item.assetText;
+    const priorVisible = Object.fromEntries(Object.entries(row.visible).filter(([key]) => key !== "publicPages"));
+    if (canonical(question) !== canonical(row.question) || canonical(visible) !== canonical(priorVisible)) {
+      throw Error("Prior baseline inputs differ for " + row.id);
+    }
+    rows.set(row.id, row);
+  }
+  return { directory, rows, startedAt: priorInput.startedAt, clocks: priorInput.clocks };
+}
+
 export function deterministicFiles() {
   return [...new Set([
     ...readdirSync(resolve("tests")).filter(name => /^task.*-.*\.test\.mjs$/.test(name)).map(name => `tests/${name}`),
@@ -153,9 +208,12 @@ export function deterministicFiles() {
 
 async function main() {
   const { values } = parseArgs({ options: { model: { type: "string" }, channel: { type: "string", default: "claude" },
-    quick: { type: "boolean" }, "record-baseline": { type: "boolean" }, "fake-empty": { type: "boolean" } } });
+    quick: { type: "boolean" }, "record-baseline": { type: "boolean" }, "resume-baseline": { type: "string" }, "fake-empty": { type: "boolean" } } });
   if (!values.model || !["claude", "openai"].includes(values.channel)) throw Error("必须指定 --model <id>，--channel 只允许 claude 或 openai");
   if (values["record-baseline"] && (values["fake-empty"] || values.quick)) throw Error("录制基线不能与 --quick 或 --fake-empty 混用");
+  if (values["resume-baseline"] && (!values["record-baseline"] || values.channel !== "openai")) {
+    throw Error("--resume-baseline requires --channel openai --record-baseline.");
+  }
   const directory = resolve("work/model-gate", new Date().toISOString().replace(/[:.]/g, "-"));
   mkdirSync(directory, { recursive: true });
   const report = { version: 1, startedAt: new Date().toISOString(), commit: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
@@ -171,29 +229,45 @@ async function main() {
     report.deterministic = { files, exitCode: replay.status, signal: replay.signal };
     if (replay.status !== 0) { report.conclusion = "确定性历史回放失败，未调用候选模型。"; code = 1; }
     else {
-      const extraPath = join(gateRoot, "model-gate-baselines", `${values.channel}-representatives.json`);
+      const openai = values.channel === "openai";
+      const extraPath = join(gateRoot, "model-gate-baselines", openai ? "openai-main.json" : "claude-representatives.json");
       const extra = existsSync(extraPath) ? readJson(extraPath) : null;
       const archived = values.channel === "claude" ? baseline.results : [];
       if (extra) {
         if (extra.corpusHash !== report.corpusHash || extra.channel !== values.channel) throw Error("补录存档的通道或题库不匹配");
-        archived.push(...extra.results);
+        if (openai && (extra.version !== 1 || !/^[0-9a-f]{40}$/.test(extra.sourceCommit) || !extra.model)) throw Error("OpenAI 存档缺少 main 提交或模型来源");
+        archived.push(...(openai ? openaiMainAnswers(config.cases, extra.results) : extra.results));
       }
       if (values["record-baseline"]) {
         if (existsSync(extraPath)) throw Error("补录存档已经存在，拒绝覆盖；请显式审阅后更新");
-        if (values.channel !== "claude" || values.model !== baseline.model) throw Error("本轮只允许用当前线上 Claude sonnet 录制代表题基线");
-        if (execFileSync("git", ["diff", "origin/main", "--", "server"], { encoding: "utf8" }).trim()) throw Error("录制基线必须使用当前 main 的产品代码");
+        if (!openai && values.model !== baseline.model) throw Error("Claude 代表题基线必须用当前线上 sonnet 录制");
+        const paths = ["server", "package.json", "package-lock.json"];
+        if (execFileSync("git", ["diff", "origin/main", "--", ...paths], { encoding: "utf8" }).trim() ||
+            execFileSync("git", ["ls-files", "--others", "--exclude-standard", "--", ...paths], { encoding: "utf8" }).trim()) throw Error("录制基线必须使用当前 main 的产品代码");
+        report.sourceCommit = execFileSync("git", ["rev-parse", "origin/main"], { encoding: "utf8" }).trim();
       } else if (!values.quick && config.cases.some(item => !archived.some(row => row.id === item.id))) {
-        throw Error("完整盲评缺少同通道存档。首次使用前先运行 --model sonnet --record-baseline；OpenAI 尚无 main 同通道存档，无法评测，不会跨通道借用 Claude 答案。");
+        throw Error("完整盲评缺少同通道存档。请用当前 main 的产品代码及其线上模型先运行 --record-baseline。");
       }
-      const selected = values["record-baseline"] ? config.cases.filter(item => item.set === "representative") : config.cases;
-      const input = { ...report, selected, archived, clocks: baseline.results.map(row => ({ id: row.id, now: row.visible.now })) };
+      const requiredCases = values["record-baseline"] && !openai ? config.cases.filter(item => item.set === "representative") : config.cases;
+      const recovery = values["resume-baseline"] ? await resumeOpenAiRecording(values["resume-baseline"], report, requiredCases) : null;
+      const selected = recovery ? requiredCases.filter(item => !recovery.rows.has(item.id)) : requiredCases;
+      if (recovery) {
+        report.resumedFrom = recovery.directory;
+        report.reusedIds = [...recovery.rows.keys()];
+        console.log("Reused " + report.reusedIds.length + " verified baseline answers. Recording " + selected.length + " missing cases.");
+      }
+      const input = { ...report, selected, archived,
+        startedAt: recovery?.startedAt || report.startedAt,
+        clocks: recovery?.clocks || baseline.results.map(row => ({ id: row.id, now: row.visible.now })) };
       saveJson(join(directory, "input.json"), input);
-      const child = spawnSync(process.execPath, [join(gateRoot, "model-gate-worker.mjs"), directory], { encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+      const child = selected.length ? spawnSync(process.execPath, [join(gateRoot, "model-gate-worker.mjs"), directory], { encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024 }) : { status: 0 };
       writeFileSync(join(directory, "worker.log"), (child.stdout || "") + (child.stderr || ""));
       if (child.stdout) process.stdout.write(child.stdout);
       const outputPath = join(directory, "results.json");
-      if (existsSync(outputPath)) report.results = readJson(outputPath);
-      if (child.status !== 0 || report.results.length !== selected.length) {
+      const recorded = existsSync(outputPath) ? readJson(outputPath) : [];
+      const rows = new Map([...(recovery?.rows ?? []), ...recorded.map(row => [row.id, row])]);
+      report.results = requiredCases.flatMap(item => rows.has(item.id) ? [rows.get(item.id)] : []);
+      if (child.status !== 0 || recorded.length !== selected.length || report.results.length !== requiredCases.length) {
         const abortedPath = join(directory, "aborted.json");
         const reason = existsSync(abortedPath) ? readJson(abortedPath).reason : child.stderr;
         code = gateFailureCode(Error(reason || "评测进程未完成"));
@@ -201,15 +275,19 @@ async function main() {
       }
       report.summary = gateSummary(report.results, { quick: Boolean(values.quick) || Boolean(values["record-baseline"]) });
       if (values["record-baseline"]) {
-        writeRepresentativeBaseline(extraPath, { ...report, cases: config.cases }, report.results);
-        report.conclusion = "代表题基线已录制；这不是候选模型的完整质量通过证明。请审阅并提交存档。";
+        if (openai) {
+          const results = openaiMainAnswers(config.cases, report.results);
+          writeFileSync(extraPath, JSON.stringify({ version: 1, channel: values.channel, model: values.model, sourceCommit: report.sourceCommit,
+            corpusHash: report.corpusHash, recordedAt: new Date().toISOString(), results }, null, 2) + "\n", { flag: "wx" });
+        } else writeRepresentativeBaseline(extraPath, { ...report, commit: report.sourceCommit, cases: config.cases }, report.results);
+        report.conclusion = "基线已录制。请审阅并提交存档后，再用完整盲评判定发布。";
       } else report.conclusion = values.quick ? "仅完成相对存档机器检查；已知缺口和无存档题单列，未调用评委，不代表完整质量通过。" : "已完成相对存档机器检查及与同通道存档的盲评。";
       code = report.summary.pass ? 0 : 1;
     }
   } catch (error) { if (gateFailureCode(error) === 2) code = 2; report.conclusion = `评测未完成：${error.message}`; }
   report.endedAt = new Date().toISOString();
   report.exitCode = code;
-  report.status = code === 2 ? "UNAVAILABLE" : code === 0 ? "PASS" : "FAIL";
+  report.status = code === 2 ? "UNAVAILABLE" : code === 0 ? report.recordBaseline ? "BASELINE_RECORDED" : "PASS" : "FAIL";
   saveJson(join(directory, "report.json"), report);
   console.log(report.conclusion);
   for (const [name, layer] of Object.entries(report.summary?.layers || {})) console.log(`${name}：绝对机器 ${layer.machinePassed}/${layer.total}；对照 ${layer.compared}，退步 ${layer.regressionCases}，已知缺口 ${layer.knownGapCases}，改进 ${layer.improvementCases}，无存档 ${layer.unbaselined}；不输 ${values.quick || values["record-baseline"] ? "未盲评" : `${layer.notLose}/${layer.total}`}，争议 ${layer.disputed}，待定 ${layer.pending}`);

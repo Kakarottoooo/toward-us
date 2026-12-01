@@ -1,16 +1,23 @@
 import { createHash } from "node:crypto";
+import { fixtureValue } from "./external-cases.mjs";
 
 export const corpusHash = (cases) => createHash("sha256").update(JSON.stringify(cases)).digest("hex");
 
+export function caseQuestion(item, at, fixtureOrigin) {
+  const text = item.probe.text;
+  return fixtureValue(fixtureOrigin ? text.replaceAll("{{origin}}", fixtureOrigin) : text, { at });
+}
+
 // Fail closed: reusing an answer is only meaningful with the exact same question and visible material.
-export function frozenCase(item, baseline, hash, rivals = ["claude", "codex"]) {
+export function frozenCase(item, baseline, hash, rivals = ["claude", "codex"], fixtureOrigin) {
   if (!baseline) return null;
   if (baseline.caseHash !== hash) throw new Error("Frozen opponent corpus hash differs");
   const rows = baseline.results.filter((row) => row.id === item.id);
   if (rows.length !== 1) throw new Error(`Frozen case missing or duplicated: ${item.id}`);
   const row = rows[0], at = Date.parse(row.visible?.now);
   if (!Number.isFinite(at) || !row.question) throw new Error(`Frozen case lacks time/question: ${item.id}`);
-  const question = item.probe.text.replace(/\{date:(-?\d+)\}/g, (_, days) => new Date(at + Number(days) * 86400000).toISOString().slice(0, 10));
+  if (item.pages && !Array.isArray(row.visible.publicPages)) throw new Error(`Frozen public observations missing: ${item.id}`);
+  const question = caseQuestion(item, at, fixtureOrigin);
   if (question !== row.question) throw new Error(`Frozen question differs: ${item.id}`);
   for (const provider of rivals) {
     if (row.rivals?.[provider]?.error || !row.rivals?.[provider]?.answer) throw new Error(`Frozen answer unavailable: ${item.id}/${provider}`);

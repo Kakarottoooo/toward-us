@@ -15,10 +15,12 @@ globalThis.modelGateDrain = async () => { while (jobs.size || last && now() - la
 export function runCliProcess(command, args, ...rest) {
   const changed = [...args], index = changed.indexOf('--model');
   const claude = /(?:^|[\\\\/])claude(?:\\.exe|\\.cmd)?$/i.test(command);
-  if (claude && index >= 0 && changed[index + 1] !== 'haiku') changed[index + 1] = process.env.MODEL_GATE_MODEL;
+  const productModel = claude ? globalThis.modelGateProductModel?.() : null;
+  if (productModel && index >= 0 && changed[index + 1] !== 'haiku') changed[index + 1] = productModel;
   const job = queue.then(async () => { if (globalThis.modelGateStopped) throw Error('Model gate transport stopped; no retry');
     globalThis.modelGateBeforeCall?.();
-    const event = { provider: claude ? 'claude' : 'codex', model: index >= 0 ? changed[index + 1] : null };
+    const event = { provider: claude ? 'claude' : 'codex', model: index >= 0 ? changed[index + 1] : null,
+      webLookup: !claude && changed.includes('web_search="live"') };
     try {
       const output = await native(command, changed, ...rest);
       globalThis.modelGateTransport?.({ ...event, output });

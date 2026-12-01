@@ -319,7 +319,7 @@ function notedText(language, facts, { userId, partnerName, people = [] }) {
 }
 
 /** What Pinky knows, for this member's own conversations: their notes and what is shared with them. */
-export async function profileContext(store, userId) {
+export async function profileContext(store, userId, activePeople) {
   const context = await store.getRelationshipContext(userId);
   const relationshipId = activePair(context) ? context.relationship.id : null;
   const partner = relationshipId ? context.members.find((member) => member.userId !== userId) : null;
@@ -336,7 +336,7 @@ export async function profileContext(store, userId) {
   };
   // What happened between them is its own list, newest first by the date it starts with, so a month-old fight is still
   // there after many new preferences (founder 11-08: a month later Pinky must still remember last month's talks).
-  const people = await listPeople(store, userId);
+  const people = activePeople ?? await listPeople(store, userId);
   // Standing portraits built from every note, including the old ones no longer listed below (画像层, 11-09).
   const portraits = await readPortraits(store, userId, partner?.userId).catch(() => ({}));
   const drawn = (key) => Boolean(portraits[key]);
@@ -457,21 +457,21 @@ export function createProfileKeeper({ store, mediator, delayMs = 20_000, emit = 
       for (const owner of new Set(changed.map((record) => record.ownerUserId).filter(Boolean))) void maintainMemory({ store, mediator, userId: owner }).catch((error) => console.error("Memory upkeep failed:", error?.message || error));
       if (changed.sessionId && changed.length) {
         const context = await store.getRelationshipContext(changed[0].ownerUserId);
-        if (context?.relationship) emit({ id: changed.sessionId, relationshipId: context.relationship.id }, "assistant.updated", changed[0].ownerUserId);
+        emit({ id: changed.sessionId, relationshipId: context?.relationship?.id || null }, "assistant.updated", changed[0].ownerUserId);
       }
       if (changed.more) running.set(name, true);
     }
     catch (error) { console.error("Profile scan failed:", error?.message || error); }
     finally { const again = running.get(name); running.delete(name); if (again) schedule(name, task); }
   };
-  const schedule = (name, task) => {
+  const schedule = (name, task, waitMs = delayMs) => {
     clearTimeout(timers.get(name));
-    const timer = setTimeout(() => { timers.delete(name); void run(name, task); }, delayMs); timer.unref?.();
+    const timer = setTimeout(() => { timers.delete(name); void run(name, task); }, waitMs); timer.unref?.();
     timers.set(name, timer);
   };
   return {
     noteTogether: (relationshipId, userId) => schedule(`together:${relationshipId}`, () => scanTogetherProfile({ store, mediator, relationshipId, userId })),
-    notePrivate: (userId, sessionId) => schedule(`private:${sessionId}`, () => scanPrivateProfile({ store, mediator, userId, sessionId })),
+    notePrivate: (userId, sessionId, { immediate = false } = {}) => schedule(`private:${sessionId}`, () => scanPrivateProfile({ store, mediator, userId, sessionId }), immediate ? 0 : delayMs),
     close: () => { for (const timer of timers.values()) clearTimeout(timer); timers.clear(); },
   };
 }

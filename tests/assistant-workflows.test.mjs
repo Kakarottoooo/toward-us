@@ -169,7 +169,7 @@ test("spoken reminder creation, continuation and cancellation update one durable
   });
   let response = await f.turn("Remind me Friday at eight every week", "speech-1"); assert.equal(response.status, 200);
   let cards = response.body.session.messages.at(-1).cards;
-  assert.equal(cards[0].localDateTime, "2026-09-11T20:00"); assert.match(response.body.session.messages.at(-1).text, /2026-09-11.*20:00.*UTC/);
+  assert.equal(cards[0].localDateTime, "2026-09-11T20:00"); assert.match(response.body.session.messages.at(-1).text, /2026-09-11.*20:00.*Coordinated Universal Time/);
   response = await f.turn("nine every week instead"); assert.equal(response.status, 200); assert.equal(response.body.session.messages.at(-1).cards[0].localDateTime, "2026-09-11T21:00");
   response = await f.turn("cancel it"); assert.equal(response.status, 200); assert.equal(response.body.session.messages.at(-1).cards[0].status, "paused");
   const saved = await f.reminderService.listReminders(f.ids[0]); assert.equal(saved.length, 1); assert.equal(saved[0].status, "paused");

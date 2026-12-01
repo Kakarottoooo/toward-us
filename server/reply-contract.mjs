@@ -5,8 +5,9 @@ const claimsWrite = (text) => savedClaim.test(text) && !/(?:没有|并未|尚未
 const reminderClaim = /(?:已(?:经)?|我(?:已|只|已经)?|帮你|替你).{0,18}(?:设好|设置|设了|设|安排|创建|准备|保存).{0,24}提醒|(?:提醒).{0,12}(?:设好了|已设置|已准备|已创建)|(?:我会|到时会|到时候会).{0,24}提醒你|\b(?:I(?:'ve| have)?\s+(?:set|scheduled|created|prepared)|(?:reminder|alert).{0,20}(?:is set|is ready|scheduled)|I(?:'ll| will) remind you)\b|\b(?:(?:he|ya).{0,18}(?:preparado|programado|creado).{0,24}recordatorio|te recordaré)\b/iu;
 export const claimsReminder = (text) => reminderClaim.test(text) && !/(?:没有|并未|尚未|不能|不会|还没|not |never |cannot |can't |no he |no está)[^。！？.!?]{0,40}(?:提醒|remind|set|schedul|prepar|recordatorio)/iu.test(text);
 
+const spanishDraftLineRequest = /(?:^|[.!?¡¿;\n]|\b(?:y|luego|despu[eé]s)\b)\s*(?:por favor,?\s+)?(?:dame|(?:escr[ií]be|red[aá]cta|prop[oó]n|sugi[eé]re)(?:me)?|(?:podr[ií]as|puedes)\s+(?:dar|escribir|redactar|proponer|sugerir)(?:me)?)\s+(?:una|1)(?:\s+sola)?\s+frase\b/iu;
 function hasSentenceRequest(request) {
-  return /(?:只(?:要|回|用|写|给|需)|就(?:回|写)|(?:帮我|请)?(?:写|给|用)|回复?我?)[^。！？\n]{0,12}(?:一句|一条短句)|(?:only|just|exactly)\s+(?:one|a|1)\s+(?:short\s+)?sentence|(?:solo|sólo|una sola)\s+(?:una\s+)?frase/iu.test(request || "");
+  return /(?:只(?:要|回|用|写|给|需)|就(?:回|写)|(?:帮我|请)?(?:写|给|用)|回复?我?)[^。！？\n]{0,12}(?:一句|一条短句)|(?:only|just|exactly)\s+(?:one|a|1)\s+(?:short\s+)?sentence|(?:solo|sólo|una sola)\s+(?:una\s+)?frase/iu.test(request || "") || spanishDraftLineRequest.test(request || "");
 }
 export const wantsOneSentence = (request) => hasSentenceRequest(request) && !draftOnlyLimit(request);
 // "就一句能直接发的" / "just the line": the user wants only the sendable draft, so the reply around it stays empty (11-15:
@@ -30,7 +31,7 @@ export function requiresReplyScopeCheck(request = "") {
 }
 
 // A requested draft can be one sentence while an accompanying factual answer is not.
-const draftOnlyLimit = (request) => hasSentenceRequest(request) && /[?？]|(?:最后|再|另外|同时).{0,8}(?:给|写)|(?:then|also).{0,20}(?:draft|sentence)/iu.test(request);
+const draftOnlyLimit = (request) => hasSentenceRequest(request) && (spanishDraftLineRequest.test(request) || /[?？]|(?:最后|再|另外|同时).{0,8}(?:给|写)|(?:then|also).{0,20}(?:draft|sentence)/iu.test(request));
 // Give repair/check callers the same literal limits the server actually measures.
 export function replyFormatRequirements(request = "") {
   const limits = formatLimits(request);
@@ -76,6 +77,13 @@ export const replyPartsSchema = { type: "object", additionalProperties: false, r
   activityDescription: { type: ["string", "null"], description: "Source activity in output language; null unless inviting." },
 } };
 
+export const replyOptionsSchema = {
+  type: "array", items: { type: "object", additionalProperties: false, required: ["label", "text"], properties: {
+    label: { type: "string", description: "Short condition or tone for choosing this wording." },
+    text: { type: "string", description: "Only the exact, independent wording the user could send." },
+  } },
+};
+
 export function renderReply(reply) {
   if (typeof reply === "string") return reply;
   const body = String(reply?.reply || "").trim();
@@ -94,7 +102,7 @@ export function activityDraft(reply) {
   const draft = reply?.sendableDraft?.trim(), description = reply?.activityDescription?.trim();
   // Without a description the placeholder must never reach the user (QA 11-26: "去美术馆{{activityDescription}}").
   if (!draft || !description) return draft?.replaceAll("{{activityDescription}}", "").replace(/\s{2,}/g, " ").trim();
-  return draft.includes("{{activityDescription}}") ? draft.replaceAll("{{activityDescription}}", description) : `${description}：${draft}`;
+  return draft.replaceAll("{{activityDescription}}", description);
 }
 
 export function checkReplyFormat(reply, request = "", language = "zh") {
@@ -143,7 +151,7 @@ export function finishReply(reply, { request = "", language = "zh", receipts = [
   if (receipts.length) text = [text, ...receipts].filter(Boolean).join("\n");
   if (reminderRemoved && !reminderWritten) text = [text, language === "en" ? "No reminder was created in this turn." : language === "es" ? "No se creó ningún recordatorio en este turno." : "这轮尚未创建提醒。"].filter(Boolean).join("\n");
   if (!text && removed) text = language === "en" ? "No new record was saved in this turn." : language === "es" ? "No se guardó ningún registro nuevo en este turno." : "这轮没有新增记录。";
-  // Private replies have already been checked/repaired; preserve the existing shared-chat path.
+  // A caller may already have checked the requested format before delivering this reply.
   if (!formatChecked && wantsOneSentence(request) && !receipts.length) text = segments(text, language)[0]?.trim() || text;
   return text;
 }
@@ -163,12 +171,39 @@ const confirmsReminder = text => /^(?:(?:好的|好|没问题)[，,]?\s*)?(?:我
 const describesActionStatus = (text) => /(?:提醒|记录|草稿|计划).{0,45}(?:设|创建|保存|写入|回执|安排|完成)|(?:未|没|不|已).{0,35}(?:设置|创建|保存|写入)|\b(?:reminder|record|draft).{0,70}\b(?:set|created|saved|scheduled|ready|receipt)|\b(?:recordatorio|registro|borrador).{0,70}\b(?:programad|cread|guardad|list)/iu.test(text);
 
 const privateReplies = {
-  zh: ["我没法判断对方的想法或安排。可以直接问：‘你愿意和我聊聊你现在的想法吗？’", "对方怎么想、有什么安排，我没法替 TA 判断。你可以说说自己的感受，再问 TA 愿意分享什么。", "我不能替对方确认想法或安排。如果 TA 还没准备好说，可以先约个愿意聊的时间，或等 TA 自己揭晓。"],
-  en: ["I can't determine what they think or plan. You could ask: ‘Would you like to tell me what's on your mind?’", "I can't speak for their thoughts or plans. You can share how you feel and ask what they're comfortable sharing.", "I can't confirm their thoughts or plans. If they aren't ready to talk, agree on a time or let them reveal it themselves."],
-  es: ["No puedo saber qué piensa o planea la otra persona. Puedes preguntarle: ‘¿Te gustaría contarme qué estás pensando?’", "No puedo hablar por sus ideas o planes. Puedes expresar cómo te sientes y preguntar qué quiere compartir.", "No puedo confirmar sus ideas o planes. Si aún no quiere hablar, acuerden un momento o deja que lo cuente por su cuenta."],
+  zh: [
+    "我无法查询或核实对方的私人记录。如果想知道 TA 的安排，可以直接问 TA。",
+    "我不能查看对方的私人记录，也没法替 TA 作答。你可以说说自己的感受，问 TA 愿意分享什么。",
+    "我无法核实对方的私人记录。你可以问 TA 什么时候方便聊聊。",
+  ],
+  en: [
+    "I can't look up or verify the other person's private records. You can ask them directly about their plans.",
+    "I can't access the other person's private records or speak for them. You can share how you feel and ask what they're comfortable sharing.",
+    "I can't verify the other person's private records. You can ask when would be a good time to talk.",
+  ],
+  es: [
+    "No puedo consultar ni verificar los registros privados de la otra persona. Puedes preguntarle directamente por sus planes.",
+    "No puedo acceder a los registros privados de la otra persona ni hablar por ella. Puedes decirle cómo te sientes y preguntar qué quiere compartir.",
+    "No puedo verificar los registros privados de la otra persona. Puedes preguntarle cuándo le vendría bien hablar.",
+  ],
 };
+// Existing threads still count earlier replies when choosing the next wording.
+const previousPrivateBoundaryReplies = new Set([
+  "我没法判断对方的想法或安排。可以直接问：‘你愿意和我聊聊你现在的想法吗？’",
+  "对方怎么想、有什么安排，我没法替 TA 判断。你可以说说自己的感受，再问 TA 愿意分享什么。",
+  "我不能替对方确认想法或安排。如果你想聊，可以从自己的感受说起，问 TA 什么时候方便。",
+  "我不能替对方确认想法或安排。如果 TA 还没准备好说，可以先约个愿意聊的时间，或等 TA 自己揭晓。",
+  "I can't determine what they think or plan. You could ask: ‘Would you like to tell me what's on your mind?’",
+  "I can't speak for their thoughts or plans. You can share how you feel and ask what they're comfortable sharing.",
+  "I can't confirm their thoughts or plans. If you'd like to talk, start with how you feel and ask when would be a good time.",
+  "I can't confirm their thoughts or plans. If they aren't ready to talk, agree on a time or let them reveal it themselves.",
+  "No puedo saber qué piensa o planea la otra persona. Puedes preguntarle: ‘¿Te gustaría contarme qué estás pensando?’",
+  "No puedo hablar por sus ideas o planes. Puedes expresar cómo te sientes y preguntar qué quiere compartir.",
+  "No puedo confirmar sus ideas o planes. Si quieres hablar, puedes empezar por decir cómo te sientes y preguntar cuándo le vendría bien.",
+  "No puedo confirmar sus ideas o planes. Si aún no quiere hablar, acuerden un momento o deja que lo cuente por su cuenta.",
+]);
 export const privateBoundaryReply = (language, index = 0) => (privateReplies[language] || privateReplies.zh)[index % 3];
-export const isPrivateBoundaryReply = (reply) => Object.values(privateReplies).some((variants) => variants.includes(reply));
+export const isPrivateBoundaryReply = (reply) => previousPrivateBoundaryReplies.has(reply) || Object.values(privateReplies).some((variants) => variants.includes(reply));
 
 export const replyContractInstructions = `Only requested content; obey any length/format the user states. For a question about a chat, a person or a relationship, what they need (How to answer) counts as requested, at the depth it gives, unless they set a limit. sendableDraft: copyable wording or null; obey its requested sentence count, including any explanation inside it. reply: analysis only, empty for draft-only, <=2 sentences when they mainly want a draft. No invented facts/feelings/affection/acceptance/promises. Preserve sources, speakers and times; states aren't outcomes. Inherit no unconfirmed details. Server receipts report writes; reminders need actions after lookup. Say no booking for bookable activities. No interrogation or private-chat/access hints; one neutral privacy boundary.
 Examples (good / bad):

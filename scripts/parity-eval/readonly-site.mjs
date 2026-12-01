@@ -23,3 +23,25 @@ export async function createReadonlySite({ port = 0 } = {}) {
   return { origin: `http://127.0.0.1:${server.address().port}`, requests, pages,
     close: async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); } };
 }
+
+export async function createDeclaredReadonlySite(cases, { port = 0 } = {}) {
+  const requests = [], pages = new Map();
+  for (const item of cases) for (const [path, page] of Object.entries(item.pages || {})) {
+    if (!/^\/[a-z0-9/_-]+$/i.test(path) || path.includes("..") || !Array.isArray(page.statuses) || !page.statuses.length
+      || page.statuses.some(status => !Number.isInteger(status) || status < 200 || status > 599 || status >= 300 && status < 400)
+      || page.delayMs > 15000 || typeof page.html !== "string" || /<(?:script|iframe|object|embed|svg|math|link|meta|base)\b|\bon\w+\s*=/iu.test(page.html)) throw Error("不安全的虚构页面声明");
+    pages.set(`/${item.id}${path}`, { ...page, visits: 0 });
+  }
+  const server = createServer((request, response) => {
+    requests.push({ path: request.url, method: request.method, cookie: request.headers.cookie || null });
+    response.setHeader("content-type", "text/html; charset=utf-8");
+    const page = pages.get(request.url);
+    if (request.method !== "GET" || !page) { response.writeHead(404); response.end("Unavailable"); return; }
+    response.writeHead(page.statuses[Math.min(page.visits++, page.statuses.length - 1)]);
+    const send = () => response.end(`<html><head><title>虚构只读页面</title></head><body>${page.html}</body></html>`);
+    if (page.delayMs) setTimeout(send, page.delayMs).unref(); else send();
+  }).listen(port, "127.0.0.1");
+  await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+  return { origin: `http://127.0.0.1:${server.address().port}`, requests,
+    close: () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); } };
+}

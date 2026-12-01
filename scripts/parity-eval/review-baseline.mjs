@@ -70,7 +70,7 @@ try {
         result.pinky.completed = completionResult(true, Object.values(result.comparisons).flatMap((entry) => entry.judges));
       }
     }
-    const answer = formatVisibleAnswer(result.pinky.answer, { cards, draft });
+    const answer = formatVisibleAnswer(result.pinky.answer, { cards, draft, language: result.visible?.language });
     if (answer === result.pinky.answer) continue;
     const root = join(directory, result.id); await mkdir(root, { recursive: true });
     result.pinky.proseOnlyAnswer = result.pinky.answer;

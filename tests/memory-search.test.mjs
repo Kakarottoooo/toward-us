@@ -67,10 +67,11 @@ test("automatic recall does not settle on a short overlapping name; an intention
 test("recall sources locate an old page and local day, but never another owner's private conversation", async (t) => {
   const f = await setup(t), [a, b] = f.users;
   const question = f.said("紫色信封怎么写？", "2025-03-12T02:00:00.000Z");
-  const record = await f.thread(a.id, { earlier: [{ messages: [question, f.said("写三句感谢", "2025-03-12T02:00:01.000Z", "assistant")] }],
+  const answer = f.said("写三句感谢", "2025-03-12T02:00:01.000Z", "assistant");
+  const record = await f.thread(a.id, { earlier: [{ messages: [question, answer] }],
     messages: Array.from({ length: 110 }, (_, index) => f.said(`recent ${index}`, "2026-11-01T10:00:00.000Z")) });
   const found = await searchMemoryResults({ store: f.store, userId: a.id, query: "紫色信封" });
-  assert.equal(found.sources[0].messageId, question.id);
+  assert.deepEqual(found.sources.map(source => source.messageId), [question.id, answer.id]);
   const options = { store: f.store, userId: a.id, channel: "me", conversationId: record.id };
   const page = await locateConversation({ ...options, messageId: question.id });
   assert.equal(page.messages[0].text, question.text);
@@ -80,7 +81,9 @@ test("recall sources locate an old page and local day, but never another owner's
   await assert.rejects(locateConversation({ ...options, date: "2025-02-30" }), { statusCode: 400 });
   await assert.rejects(locateConversation({ ...options, date: "2025-01-01" }), { statusCode: 404 });
   assert.deepEqual((await searchMemoryResults({ store: f.store, userId: b.id, query: "紫色信封" })).sources, []);
-  assert.deepEqual(citedReply(`当时这样说 [recall:${question.id}] [recall:forged]`, found.sources).sources, found.sources);
+  const cited = citedReply(`当时说“写三句感谢” [recall:${answer.id}] [recall:forged]`, found.sources);
+  assert.deepEqual(cited.sources, [found.sources[1]]);
+  assert.equal((await locateConversation({ ...options, messageId: cited.sources[0].messageId })).messageId, answer.id);
 });
 
 test("an old detail is found in older pages and notes, with its day, scoped to a person's own conversation when asked there", async (t) => {

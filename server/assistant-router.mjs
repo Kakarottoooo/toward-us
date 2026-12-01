@@ -3,15 +3,15 @@ import { eitherWord, nameOr } from "./display-name.mjs";
 import { withChatRequest, withChatSignal, chatSignal, regenerateChatReply } from "./chat-response.mjs";
 import { screenshotPending, screenshotTurnMessages, visibleAssistantText } from "./screenshot-turn.mjs";
 import { screenText } from "./ai-screening.mjs";
-import { keepMessages, summarizeEarlier } from "./thread-pages.mjs";
+import { earlierSummaryForAI, keepMessages, summarizeEarlier } from "./thread-pages.mjs";
 import { finishReply, isPrivateBoundaryReply, renderReply, requiresReplyScopeCheck, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
 import { prepareSourceReply } from "./source-reply.mjs";
 import { checkPlanConstraints } from "./plan-constraints.mjs";
 import { createWebTurn, pageUrls, webSourceText } from "./readonly-web.mjs";
 import { gettingToKnow, profileContext } from "./profile.mjs";
 import { markAsked, togetherWith } from "./people-stages.mjs";
-import { asksToRecall, prefetchRecall, recallLookup, searchMemoryResults } from "./memory-search.mjs";
-import { citedReply, locateConversation, readableConversation, conversationMessages } from "./conversation-recall.mjs";
+import { asksToRecall, findSharedQuotation, isExplicitRememberRequest, prefetchRecall, recallLookup, searchMemoryResults } from "./memory-search.mjs";
+import { citedReply, conversationCalendar, locateConversation, readableConversation, conversationMessages } from "./conversation-recall.mjs";
 import { listPeople, livePerson } from "./people.mjs";
 import { cycleContext, isCycleRecord, logPeriod } from "./cycle.mjs";
 import { notTriedYet } from "./discover.mjs";
@@ -26,7 +26,7 @@ import { handoffUrl, isCalendar } from "./handoff.mjs";
 import { prepareHandoff } from "./handoffs.mjs";
 import { appendTogetherMessage, memberLanguage } from "./together-domain.mjs";
 import { recordUsage } from "./usage.mjs";
-import { importContext } from "./chat-import.mjs";
+import { importContext, quotedImportSources } from "./chat-import.mjs";
 import { draftAgreementFromTogether } from "./together-domain.mjs";
 import { askAboutPromise, openPromises } from "./promise-checks.mjs";
 import { answerDateCheck, askAfterDate } from "./date-checks.mjs";
@@ -36,7 +36,30 @@ import { isAiLimit } from "./ai-budget.mjs";
 const collections = { reminder: "reminders", checkin: "checkins", memory: "memories", plan: "privateAgentThreads", milestone: "milestones", agreement: "agreements", commitment: "commitments", space: "spaces", space_item: "spaceItems" };
 const shareDigest = (share) => createHash("sha256").update(JSON.stringify([share.spaceId, share.title, share.text, share.date, share.photoId || null])).digest("hex");
 const clean = (value, limit) => typeof value === "string" ? value.trim().replace(/\0/g, "").slice(0, limit) : "";
+function separateReplyOptions(value) {
+  if (!Array.isArray(value) || value.length < 2 || value.length > 8) return [];
+  const choices = value.map((choice) => ({
+    label: clean(choice?.label, 4000),
+    text: clean(choice?.text, 4000),
+  }));
+  if (choices.some(({ label, text }) => !label || label.length > 120 || label.includes("\n") || !text || text.length > 2000)
+    || new Set(choices.map(({ text }) => text)).size !== choices.length) return [];
+  return choices;
+}
+function presentReply(reply, options, sources, keepReceipt = null) {
+  const optionText = options.map(({ label, text }) => label + "\n" + text).join("\n\n");
+  const cited = citedReply([keepReceipt?.text, reply, optionText].filter(Boolean).join("\n\n"), sources);
+  if (keepReceipt) cited.sources = [keepReceipt.source, ...cited.sources].slice(0, 3);
+  const cleanOptions = options.map(({ label, text }) => ({ label: citedReply(label).reply, text: citedReply(text).reply }));
+  const cleanOptionText = cleanOptions.map(({ label, text }) => label + "\n" + text).join("\n\n");
+  if (cleanOptionText && cited.reply.endsWith(cleanOptionText)) {
+    cited.replyOptions = { intro: cited.reply.slice(0, -cleanOptionText.length).trim(), choices: cleanOptions };
+  }
+  return cited;
+}
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+const hasItemId = (session, itemId) => session.messages.some((message) => message.itemId === itemId)
+  || (session.earlier || []).some((page) => (page.messages || []).some((message) => message.itemId === itemId));
 const say = (language, zh, en, es) => language === "en" ? en : language === "es" ? es : zh;
 const unpaired = (language) => say(language, "先邀请另一半加入，再分享你确认的内容。私人对话仍可继续。", "Invite your partner before sharing. Your private conversation can continue.", "Invita a tu pareja antes de compartir. Puedes seguir hablando en privado.");
 const activePair = (context) => context?.relationship.status === "active" && context.members.length === 2;
@@ -45,6 +68,18 @@ const localTime = (value, timezone) => {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(value)).map(({ type, value }) => [type, value]));
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 };
+const UNDOABLE = new Set(["reminder", "checkin", "memory", "space_item"]);
+
+function reminderDateTime(record, language, displayTimezone) {
+  const savedTimezone = record.timezone || "UTC";
+  let timezone = displayTimezone || savedTimezone;
+  const zoneName = (zone) => new Intl.DateTimeFormat(language, { timeZone: zone, timeZoneName: "long" })
+    .formatToParts(new Date(record.dueAt)).find((part) => part.type === "timeZoneName")?.value || zone;
+  let timezoneLabel;
+  try { timezoneLabel = zoneName(timezone); }
+  catch { timezone = savedTimezone; timezoneLabel = zoneName(timezone); }
+  return { localDateTime: localTime(record.dueAt, timezone), timezone, timezoneLabel };
+}
 
 const hurting = (value) => /难受|难过|伤心|委屈|想哭|哭了|心痛|心碎|崩溃|分手|好累|撑不住|upset|it hurts|heartbroken|broke up|so sad|crying|triste|me duele|lloro|rompimos/i.test(String(value || ""));
 
@@ -65,12 +100,14 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     const records = await available(store, session.ownerUserId);
     const validSources = new Map();
     for (const source of session.messages.flatMap((message) => message.sources || [])) {
+      if (source.channel === "import") continue;
       const key = `${source.channel}:${source.conversationId}`;
       if (!validSources.has(key)) validSources.set(key, await readableConversation(store, session.ownerUserId, source.channel, source.conversationId)
         .then((record) => conversationMessages(store, session.ownerUserId, source.channel, record)).then((messages) => new Set(messages.map((message) => message.id))).catch(() => new Set()));
     }
     return { id: session.id, language: session.language, timezone: session.timezone, version: session.version, ...(session.personId ? { personId: session.personId } : {}), earlierPages: session.earlier?.length || 0, messages: session.messages.map((message, index) => ({
-      ...(message.sources?.length ? { sources: message.sources.filter((source) => validSources.get(`${source.channel}:${source.conversationId}`)?.has(source.messageId)) } : {}),
+      ...(message.sources?.length ? { sources: message.sources.filter((source) => source.channel === "import" || validSources.get(`${source.channel}:${source.conversationId}`)?.has(source.messageId)) } : {}),
+      ...(message.replyOptions ? { replyOptions: message.replyOptions } : {}),
       id: message.id, role: message.role, text: visibleAssistantText(message, session.messages[index - 1]), ...(message.copyableReply ? { copyableReply: message.copyableReply } : {}), ...(screenshotPending(message) ? { screenshotPending: true } : {}), ...(message.screenshotOutcome === "stopped" ? { stopped: true } : {}), createdAt: message.createdAt, ...(message.itemId ? { itemId: message.itemId } : {}), ...(["noted", "together_ask"].includes(message.kind) ? { kind: message.kind, ...(message.personId ? { personId: message.personId } : {}) } : {}), ...(message.call ? { call: message.call } : {}), ...(message.dateCheck ? { dateCheck: { title: message.dateCheck.title, date: message.dateCheck.date } } : {}), ...(message.dateAnswer ? { dateAnswer: { rating: message.dateAnswer.rating, told: Boolean(message.dateAnswer.toldAt) } } : {}), ...(message.photoIds?.length ? { photoIds: message.photoIds } : {}),
       ...(message.cards ? { cards: message.cards.map((reference) => {
         if (reference.kind === "link") return { id: reference.id, kind: "link", version: 1, title: reference.title, url: reference.url, status: "active" };
@@ -82,7 +119,9 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
         if (undone) return { id: reference.id, kind: reference.kind, version: reference.version, status: "undone", title: say(session.language, `已撤销：${undone.title}`, `Undone: ${undone.title}`, `Deshecho: ${undone.title}`) };
         const current = records.find(({ kind, record }) => kind === reference.kind && record.id === reference.id);
         if (!current && reference.title) return { id: reference.id, kind: reference.kind, version: reference.version, status: "unavailable", title: say(session.language, `已移走：${reference.title}`, `Removed: ${reference.title}`, `Quitado: ${reference.title}`) };
-        return current ? card(current.kind, current.record, session.language) : { id: reference.id, kind: reference.kind, version: reference.version, status: "unavailable", title: say(session.language, "记录已归档或不可用", "Record archived or unavailable", "Registro archivado o no disponible") };
+        return current ? card(current.kind, current.record, session.language, {
+          displayTimezone: reference.displayTimezone, undoable: reference.undoable === true && reference.version === current.record.version && current.record.visibility === "private",
+        }) : { id: reference.id, kind: reference.kind, version: reference.version, status: "unavailable", title: say(session.language, "记录已归档或不可用", "Record archived or unavailable", "Registro archivado o no disponible") };
       }) } : {}),
     })) };
   };
@@ -137,6 +176,13 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     const { record, ...page } = result;
     res.json({ ...page, messages: shown.messages, ...(record.personId ? { personId: record.personId } : {}) });
   });
+  router.get("/assistant/sessions/:id/import-original", async (req, res) => {
+    const userId = req.auth.user.id;
+    const session = await owned(store, req.params.id, userId);
+    if (!chatImports?.readOriginal) throw fail(404, "Original message not available.");
+    const source = await chatImports.readOriginal(userId, session.id, clean(req.query.importId, 80), clean(req.query.messageId, 80));
+    res.set("Cache-Control", "no-store").json(source);
+  });
   router.get("/assistant/sessions/:id", async (req, res) => {
     const session = await owned(store, req.params.id, req.auth.user.id);
     res.json({ session: await output((req.query.opened === "1" && ((await askToKnow(store, { userId: req.auth.user.id, session }).catch(() => null)) || (await askAfterDate(store, { userId: req.auth.user.id, session }).catch(() => null)) || await askAboutPromise(store, { userId: req.auth.user.id, session }).catch(() => null))) || session) });
@@ -166,15 +212,17 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     }
     return records.sort((a, b) => b.record.updatedAt.localeCompare(a.record.updatedAt));
   }
-  const card = (kind, record, language) => ({
+  const card = (kind, record, language, { displayTimezone, undoable = false } = {}) => ({
     id: record.id, kind, title: record.title || record.draft?.title || (kind === "space" ? "" : record.description) || say(language, kind === "memory" ? "私人记忆" : "日常记录", kind === "memory" ? "Private memory" : "Daily check-in", kind === "memory" ? "Recuerdo privado" : "Registro diario"),
     text: record.text || record.draft?.shareableSummary || record.summary || (kind === "space" ? record.description : null) || null, status: record.status, version: record.version,
     // The memory albums open as Moments, under their own name in every language.
     ...(kind === "space" && record.system === "moments" ? { title: say(language, "回忆", "Moments", "Momentos") } : {}),
     ...(kind === "space" && record.system === "watched" ? { title: say(language, "一起看过的", "Watched together", "Vistos juntos") } : {}),
     url: record.system === "watched" || record.album === "watched" ? "/?view=moments&watched=1" : record.system === "moments" || record.album === "moments" ? "/?view=moments" : kind === "space" ? `/?view=space&space=${encodeURIComponent(record.id)}` : kind === "space_item" ? `/?view=space&space=${encodeURIComponent(record.spaceId)}` : kind === "reminder" ? `/?view=reminders&reminder=${encodeURIComponent(record.id)}` : ["agreement", "commitment"].includes(kind) ? `/?view=decide&issue=${encodeURIComponent(record.issueId || "")}` : kind === "milestone" ? `/?view=plans&milestone=${encodeURIComponent(record.id)}` : kind === "plan" ? `/?view=plans&thread=${encodeURIComponent(record.id)}` : `/?view=${kind === "memory" ? "memories" : "checkins"}`,
-    ...(kind === "reminder" ? { localDateTime: localTime(record.dueAt, record.timezone), timezone: record.timezone, frequency: record.frequency, nextOccurrenceOnly: Boolean(record.occurrenceOriginalDueAt), weeklyTime: record.localTime } : {}),
+    ...(kind === "reminder" ? { ...reminderDateTime(record, language, displayTimezone), frequency: record.frequency, nextOccurrenceOnly: Boolean(record.occurrenceOriginalDueAt), weeklyTime: record.localTime } : {}),
     ...(kind === "plan" ? { date: record.draft?.date } : {}),
+    ...(undoable && UNDOABLE.has(kind) ? { undoable: true } : {}),
+    ...(kind === "reminder" && displayTimezone ? { displayTimezone } : {}),
   });
   // One private turn, shared by the App routes and the iMessage adapter. Returns the raw session and whether `itemId` was already handled.
   // While a turn runs, this member alone can see which step Pinky is on (App, iMessage or call alike); it ends with the turn.
@@ -182,8 +230,11 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     const progress = activity ? activity.forMember(userId) : () => {};
     try {
       const result = await runTurn(userId, sessionId, body, { ...options, progress });
-      // A promise said here stays this member's alone; it is noticed in the background once the chat goes quiet.
-      if (!result.duplicate) { promises?.notePrivate(userId, sessionId); profile?.notePrivate(userId, sessionId); }
+      // Explicit saves start the usual private extraction without waiting for chat to go quiet.
+      if (!result.duplicate) {
+        promises?.notePrivate(userId, sessionId);
+        profile?.notePrivate(userId, sessionId, { immediate: !body?.photoIds?.length && isExplicitRememberRequest(body?.text) });
+      }
       if ((result.session.earlier?.length || 0) > (result.session.summarizedPages || 0)) void summarizeEarlier({ store, mediator, userId, sessionId }).catch((error) => console.error("Could not summarise the earlier conversation:", error?.message || error));
       // "我和阿杰在一起了": the one moment Pinky asks whether someone is the one (founder 11-09, three stages).
       if (!result.duplicate) {
@@ -204,7 +255,7 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     const photoIds = Array.isArray(body?.photoIds) ? [...new Set(body.photoIds.map((id) => clean(id, 80)).filter(Boolean))].slice(0, 6) : [];
     if ((!text && !photoIds.length) || !itemId) throw fail(400, "Text and a unique itemId are required.");
     for (const id of photoIds) { const photo = await visiblePhoto(store, id, userId); if (photo.ownerUserId !== userId || photo.visibility !== "private") throw fail(400, "Send photos from this conversation."); }
-    if (session.messages.some((message) => message.itemId === itemId)) return { session, duplicate: true };
+    if (hasItemId(session, itemId)) return { session, duplicate: true };
     await screenText(text);
     const records = await available(store, userId);
     await ensureMomentSpaces(store, userId);
@@ -212,52 +263,128 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     const dialogue = session.messages.map((message, index) => message.role === "assistant"
       ? { ...message, text: visibleAssistantText(message, session.messages[index - 1]) } : message)
       .filter((message) => message.role !== "assistant" || message.text || message.call || message.cards?.length);
+    const recent = dialogue.slice(-29);
+    const localDay = conversationCalendar(session.timezone);
+    const recentSources = new Map(recent.flatMap((message, index) => message.id && message.text && !message.noAi
+      && ["user", "assistant"].includes(message.role) && (!message.kind || message.kind === "text")
+      ? [[message.id, { channel: "me", conversationId: session.id, messageId: message.id, citationKey: `turn-${index + 1}`,
+        date: localDay(message.createdAt), ...(session.personId ? { personId: session.personId } : {}) }]] : []));
+    const sourceTag = (id) => recentSources.has(id) ? { sourceTag: `[recall:${recentSources.get(id).citationKey}]` } : {};
+    const requestedText = text.normalize("NFKC").toLocaleLowerCase();
+    // Bind a title already supplied by the member to their current record ID and version.
+    // available() limits reminders to this account's own private records.
+    const namedReminders = new Set(records.filter(({ kind, record }) => kind === "reminder" && record.title
+      && requestedText.includes(String(record.title).normalize("NFKC").toLocaleLowerCase())));
+    const otherRecords = records.filter((entry) => !namedReminders.has(entry)
+      && (entry.kind !== "memory" || !entry.record.kind || entry.record.kind === "memory"));
+    const plannerRecords = [...namedReminders, ...otherRecords].slice(0, 200).map((entry) => {
+      const { kind, record } = entry;
+      const metadata = { id: record.id, kind, version: record.version, status: record.status };
+      if (kind === "checkin") return { ...metadata, date: localTime(record.createdAt, session.timezone).slice(0, 10) };
+      if (kind !== "reminder") return metadata;
+      return { ...metadata, frequency: record.frequency, ...(namedReminders.has(entry) ? { title: record.title, dueAt: record.dueAt, timezone: record.timezone } : {}) };
+    });
+    const ownerPeople = await listPeople(store, userId, { archived: true }).catch(() => null);
+    const focus = ownerPeople?.find((person) => person.id === session.personId);
+    const voiceCaptionText = (rows) => `[Voice call] ${rows.map((row) => `${row.role === "agent" ? "Ourever" : "User"}: ${row.text}`).join("\n")}`.slice(-3000);
+    const earlier = earlierSummaryForAI(session);
+    // An older screenshot may already be the subject of the last user turn.
+    const previousUserTurn = photoIds.length ? null : recent.findLast((message) => message.role === "user" && !message.noAi && (message.text || message.photoIds?.length));
+    const imported = await chatImports?.screenshotContext?.(userId, session.id, text, previousUserTurn);
     let context = {
       now: new Date().toISOString(), timezone: session.timezone, localDateTime: localTime(new Date(), session.timezone),
       // The whole recent exchange, so the model sees what it already did; only the last message is the new request.
       // A voice call appears as its captions, so the user can refer back to what was said on the call.
-      messages: [...dialogue.map(({ role, text, call, createdAt }) => ({ role, createdAt, text: call ? `[Voice call] ${call.rows.map((row) => `${row.role === "agent" ? "Ourever" : "User"}: ${row.text}`).join("\n")}`.slice(-3000) : role === "assistant" ? String(text || "").slice(0, 600) : text })), userMessage].slice(-30),
+      messages: [...recent.map(({ id, role, text, call, createdAt }) => ({ role, createdAt, text: call ? voiceCaptionText(call.rows) : role === "assistant" ? String(text || "").slice(0, 600) : text, ...sourceTag(id) })), userMessage],
       // Notes kept about people are already in context.profile with their ids; Pinky's own bookkeeping (people, portraits,
       // tidy state, what the member wants) is never a record to act on (scale test 11-09: after years these crowded out the rest).
-      records: records.filter(({ kind, record }) => kind !== "memory" || !record.kind || record.kind === "memory").slice(0, 200).map(({ kind, record }) => ({ id: record.id, kind, version: record.version, status: record.status, ...(kind === "reminder" ? { frequency: record.frequency } : {}), ...(kind === "checkin" ? { date: localTime(record.createdAt, session.timezone).slice(0, 10) } : {}) })),
+      records: plannerRecords,
       partnerDraft: session.partnerMessage && !session.partnerMessage.sharedAt ? { cardId: session.partnerMessage.cardId, text: session.partnerMessage.text, openOn: session.partnerMessage.openOn || null } : null,
       recentCards: ([...session.messages].reverse().find((message) => message.cards?.length)?.cards || []).map(({ id, kind, version }) => ({ id, kind, version })),
       webSearch: Boolean(mediator.webSearch), attachedPhotos: photoIds,
-      ...(session.earlierSummary ? { earlier: session.earlierSummary } : {}),
+      ...(earlier ? { earlier } : {}),
       openPromises: await openPromises(store, userId, session).catch(() => []),
       notTriedYet: await notTriedYet(store, userId, "me").catch(() => []),
       gettingToKnow: await gettingToKnow(store, userId).catch(() => false),
       cycle: await cycleContext(store, userId, localTime(new Date(), session.timezone).slice(0, 10)).catch(() => null),
-      profile: await profileContext(store, userId).then((profile) => session.personId ? { ...profile, people: (profile.people || []).filter((person) => person.id === session.personId) } : profile).catch(() => ({ me: [], partner: [], us: [] })),
+      profile: await profileContext(store, userId, ownerPeople?.filter((person) => livePerson(person, userId))).then((profile) => session.personId ? { ...profile, people: (profile.people || []).filter((person) => person.id === session.personId) } : profile).catch(() => ({ me: [], partner: [], us: [] })),
       // A person's own conversation (founder 11-09): everything here is about this one person.
-      ...(session.personId ? { focus: await listPeople(store, userId, { archived: true }).then((people) => { const person = people.find((item) => item.id === session.personId); return person ? { personId: person.id, name: person.name } : null; }).catch(() => null) } : {}),
+      ...(session.personId ? { focus: focus ? { personId: focus.id, name: focus.name } : null } : {}),
       chatImports: chatImports ? importContext((await store.listRelationshipRecordsForUser("chatImports", userId)).filter((record) => canViewRecord(record, userId))) : [],
-      screenshotConversation: chatImports?.screenshotContext ? await chatImports.screenshotContext(userId, session.id) : null,
+      screenshotConversation: imported?.context || null,
       spaces: await (async () => { const all = await listSpaces(store, userId); return [...spaceContext(all, { shared: false }).map((space) => ({ ...space, shared: false })), ...spaceContext(all, { shared: true }).map((space) => ({ ...space, shared: true }))]; })(),
     };
     // Pinky answers in the interface language this member picked, whatever language they type in (founder 11-06: one language everywhere, the one each member picked).
     const language = await memberLanguage(store, userId, body?.language);
     const unavailable = () => fail(503, say(language, "Ourever 暂时不可用，什么都没有改动。请稍后再试。", "Ourever is unavailable right now. Nothing was changed; please try again later.", "Ourever no está disponible ahora. No se cambió nada; inténtalo de nuevo más tarde."));
-    let plan; const recallSources = [], replySources = [];
+    let plan; const recallSources = [...recentSources.values(), ...(imported?.sourceTags || [])], replySources = [];
     const boundaryIndex = session.messages.filter((message) => message.role === "assistant" && isPrivateBoundaryReply(message.text)).length;
-    const normalizePlan = (value) => normalizeAssistantTurn(value, language, boundaryIndex);
+    let sharedRecallQuery = "";
+    const normalizePlan = (value) => {
+      const { sharedRecallQuery: requested, ...turn } = value || {};
+      const phrase = clean(requested, 120);
+      sharedRecallQuery = turn.privateBoundary === true && /[\p{L}\p{N}]{2}/u.test(phrase) && text.toLowerCase().includes(phrase.toLowerCase()) ? phrase : "";
+      const normalized = normalizeAssistantTurn(turn, language, boundaryIndex);
+      if (turn.privateBoundary !== true || photoIds.length || !Array.isArray(turn.actions)) return normalized;
+      // The boundary still rejects model prose and writes. The normal query handler can read
+      // a single reminder already named by this member and projected into this turn.
+      const uniqueReminder = namedReminders.size === 1 ? [...namedReminders][0].record : null;
+      const query = uniqueReminder && turn.actions.find((action) => action?.kind === "reminder" && action.operation === "query" && action.targetId === uniqueReminder.id);
+      if (!query) return normalized;
+      return normalizeAssistantTurn({ ...normalized, actions: [{
+        kind: "reminder", operation: "query", targetId: uniqueReminder.id, expectedVersion: null, query: null,
+        queryPeriod: "all", occurrence: null, fields: { timezone: clean(query.fields?.timezone, 64) || null },
+      }] }, language, boundaryIndex);
+    };
     // These are the same owner-projected inputs the planner saw, not another member's history.
-    const history = dialogue.slice(-29).map(({ role, text, createdAt, call }) => ({ role, text, createdAt, ...(call ? { call: call.rows } : {}) })), historySources = [];
+    const history = recent.map(({ id, role, text, createdAt, call }) => ({ role, text, createdAt, ...(call ? { call: call.rows } : {}), ...sourceTag(id) })), historySources = [];
     if (history.length) historySources.push({ kind: "conversation", text: JSON.stringify(history) });
     if (Object.values(context.profile).some((value) => Array.isArray(value) ? value.length : Boolean(value))) historySources.push({ kind: "visible_memory", text: JSON.stringify(context.profile) });
-    if (context.screenshotConversation?.transcript) replySources.push({ kind: "import", text: context.screenshotConversation.transcript });
+    const importConversation = context.screenshotConversation?.earlier ?? context.screenshotConversation;
+    const importedTranscript = importConversation?.transcript;
+    if (importedTranscript) replySources.push({ kind: "import", text: importedTranscript });
+    const presentTurnReply = (reply, options, keepReceipt) => {
+      const cited = presentReply(reply, options, recallSources, keepReceipt);
+      const originals = cited.sources.filter((source) => source.channel === "import");
+      for (const source of quotedImportSources(cited.reply, imported?.originals)) {
+        if (!originals.some((item) => item.messageId === source.messageId)) originals.push(source);
+      }
+      if (!originals.length) return cited;
+      const imports = new Set(originals.map((source) => source.conversationId));
+      const summaries = new Set([...session.messages, ...(session.earlier || []).flatMap((page) => page.messages || [])]
+        .filter((message) => message.cards?.some((card) => card.kind === "chat_import" && imports.has(card.id)))
+        .map((message) => message.id));
+      cited.sources = [...(keepReceipt ? [keepReceipt.source] : []), ...originals, ...cited.sources.filter((source) =>
+        source.channel !== "import" && source !== keepReceipt?.source && !(source.channel === "me" && source.conversationId === session.id && summaries.has(source.messageId)))].slice(0, 3);
+      return cited;
+    };
     if (transcript || /^(?:这是.{0,12})?(?:语音转写|语音的转写|voice transcript|transcripci[oó]n)/iu.test(text)) replySources.push({ kind: "transcript", text });
     if (replySources.some((source) => source.kind === "transcript")) context.sourceTranscript = text;
     const webTurn = createWebTurn({ reader: mediator.readonlyWeb, failures: session.webFailures });
 
-    const recalled = await prefetchRecall({ store, userId, personId: session.personId || null }, text).catch(() => null);
-    if (recalled) { context.lookups = [...(context.lookups || []), recallLookup(recalled, text)]; recallSources.push(...recalled.sources); replySources.push({ kind: "recall", text: recalled.findings }); }
+    const firstCoachTurn = Math.max(0, recent.length - 20);
+    const excludeOriginalIds = new Set(recent.slice(firstCoachTurn).map(({ id }) => id));
+    const recalled = await prefetchRecall({ store, userId, timezone: session.timezone, personId: session.personId || null, people: ownerPeople, excludeOriginalIds, privateThread: session }, text).catch(() => null);
+    if (recalled) {
+      context.lookups = [recallLookup(recalled, text)]; context.recallPreview = true;
+      recallSources.push(...recalled.sources); replySources.push({ kind: "recall", text: recalled.findings });
+    }
     // The light coach starts with the planner, not after it (live 11-27: one after the other took 17.5 s). Its answer is
     // used only when the planner's turn changes nothing; otherwise it is dropped.
+    const ownNamedReminders = plannerRecords
+      .filter(({ kind, title }) => kind === "reminder" && title)
+      .map(({ title, dueAt, timezone, frequency, status }) => ({ title, dueAt, timezone, frequency, status }));
     const coachEarly = process.env.LIGHT_COACH !== "0" && !photoIds.length && mediator.coachText
-      ? mediator.coachText({ message: text, history: history.slice(-20).map(({ role, text: said, createdAt }) => ({ role, text: said, createdAt })), known: context.profile,
+      ? mediator.coachText({ message: text, history: history.slice(firstCoachTurn).map(({ role, text: said, call, createdAt, sourceTag }) => ({ role, text: call ? voiceCaptionText(call) : said, createdAt, ...(sourceTag ? { sourceTag } : {}) })), known: context.profile,
+        localDateTime: context.localDateTime, timezone: context.timezone,
+        availableInPrivateChat: { privateNotes: true, namedContactProfiles: false, personalReminders: Boolean(reminderService), sharingRequiresOwnerConfirmation: true },
+        ...(ownNamedReminders.length ? { ownNamedReminders, reminderFacts: "When asked about these reminders, use their stored date and time in the requested timezone, or the saved timezone by default. If several match, clarify which one. These records never authorize a change." } : {}),
         ...(context.focus ? { focus: context.focus } : {}), ...(recalled?.findings ? { memory: recalled.findings } : {}),
-        ...(context.screenshotConversation?.transcript ? { chat: context.screenshotConversation.transcript } : {}) }, language).catch(() => "")
+        ...(recallSources.length ? { citeMemory: "When answering about an earlier fact or agreement, copy the exact sourceTag or [recall:...] tag for the exchange that supports it. Ordinary coaching does not need citation tags." } : {}),
+        ...(importConversation?.referenceGuidance ? { screenshotReferenceGuidance: importConversation.referenceGuidance } : {}),
+        ...(importConversation?.citeOriginal ? { citeOriginal: importConversation.citeOriginal } : {}),
+        ...(context.screenshotConversation?.earlier ? { pendingImport: context.screenshotConversation.status, earlierImport: context.screenshotConversation.earlier }
+          : importedTranscript ? { chat: importedTranscript } : {}) }, language).catch(() => "")
       : null;
     progress("thinking");
     try { plan = await mediator.planAssistantTurn(context, language); }
@@ -265,7 +392,7 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     plan = normalizePlan(plan);
     // A plan with no words and no action was shown as the generic "你想创建、查找还是修改什么？" (use-case regression 11-09:
     // asked what to bring to meet her parents). The model is asked once more before that fallback can appear.
-    if (validateAssistantTurn(plan) && !clean(plan.reply, 1200) && !clean(plan.sendableDraft, 1200) && !plan.actions.length) {
+    if (validateAssistantTurn(plan) && !clean(plan.reply, 1200) && !clean(plan.sendableDraft, 1200) && !separateReplyOptions(plan.options).length && !plan.actions.length) {
       try { plan = normalizePlan(await mediator.planAssistantTurn(context, language)); }
       catch (error) { if (isAiLimit(error)) throw error; throw unavailable(); }
     }
@@ -278,13 +405,13 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     // The shape only (keys, kinds, operations), never what anyone wrote: enough to find why a planner answer failed.
     if (!validateAssistantTurn(plan)) { console.error("Invalid planner turn:", JSON.stringify({ keys: Object.keys(plan || {}), actions: Array.isArray(plan?.actions) ? plan.actions.map((action) => ({ keys: Object.keys(action || {}), kind: action?.kind, operation: action?.operation, fields: Object.keys(action?.fields || {}) })) : typeof plan?.actions })); throw fail(502, "The assistant could not prepare a valid action. Nothing was changed."); }
     // A turn that needs the outside world: look it up, then plan once more with the findings. Searches never run twice.
-    const searches = webTurn.results.length ? [] : plan.actions.filter((action) => action.kind === "web_read" || action.kind === "web_search" && mediator.lookup || action.kind === "chat_search" && chatImports || action.kind === "memory_search" && !recalled).slice(0, 3);
+    const searches = webTurn.results.length ? [] : plan.actions.filter((action) => action.kind === "web_read" || action.kind === "web_search" && mediator.lookup || action.kind === "chat_search" && chatImports || action.kind === "memory_search").slice(0, 3);
     if (searches.length) {
       const web = searches.find((action) => ["web_search", "web_read"].includes(action.kind));
       progress(web ? "searching_web" : "searching_chats", web?.query || null);
       // Chat searches read only imports this member can see; the shared copy of a couple's import is searchable by both.
       const lookups = await Promise.all(searches.map(async (action) => action.kind === "memory_search"
-        ? await searchMemoryResults({ store, userId, query: action.query || "", date: action.fields?.date || "", personId: session.personId || null }).then((result) => { recallSources.push(...result.sources); replySources.push({ kind: "recall", text: result.findings }); return recallLookup(result, `${action.query || ""} ${action.fields?.date || ""}`.trim()); }).catch(() => ({ query: action.query, findings: "The search failed. Say the search failed, not that no record exists." }))
+        ? await searchMemoryResults({ store, userId, query: action.query || "", fallbackQuery: text, date: action.fields?.date || "", timezone: session.timezone, personId: session.personId || null, includeContactRecall: asksToRecall(text) }).then((result) => { recallSources.push(...result.sources); replySources.push({ kind: "recall", text: result.findings }); return recallLookup(result, `${action.query || ""} ${action.fields?.date || ""}`.trim()); }).catch(() => ({ query: action.query, findings: "The search failed. Say the search failed, not that no record exists." }))
         : action.kind === "chat_search"
         ? { query: `chat history ${action.query || ""} ${action.fields?.date || ""}`.trim(), findings: await chatImports.search(userId, action.targetId, { query: action.query || "", date: action.fields?.date || "" }).catch(() => "This chat history is not available.") }
         : action.kind === "web_read" ? { query: action.query, findings: action.query }
@@ -294,7 +421,7 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
       if (urls.length) context.webPages = await webTurn.read(urls);
       if (context.webPages) lookups.push({ query: "Public page verification", findings: "See context.webPages for observed public data." });
       progress("writing");
-      context = { ...context, lookups };
+      context = { ...context, lookups, recallPreview: false };
       try { plan = normalizePlan(await mediator.planAssistantTurn({ ...context, lookups }, language)); }
       catch (error) { if (isAiLimit(error)) throw error; throw unavailable(); }
       if (!validateAssistantTurn(plan)) throw fail(502, "The assistant could not prepare a valid action. Nothing was changed.");
@@ -312,9 +439,11 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
       checked = checkPlanConstraints(plan.planConstraints, { context, reply: clean(plan.reply, 1200) });
       if (!checked.ok) plan = { reply: say(language, "这份安排还没通过预算或条件核对，我暂时不能把它当作可执行方案；相关价格、地点、日期和安全条件仍需核实。", "This plan has not passed the budget or constraint checks, so I cannot present it as ready to use; its prices, location, dates and safety conditions still need verification.", "El plan aún no supera la comprobación de presupuesto o condiciones; faltan por verificar precios, lugar, fechas y seguridad."), actions: [] };
     }
+    const privateBoundary = isPrivateBoundaryReply(plan.reply);
     // A short conversational acknowledgement is not consent to create a mood
     // card; an explicit diary/recording request still keeps its normal action.
-    if (wantsOneSentence(text) && !/记下|记录|日记|打卡|journal|diary|record|log\b|diario|registr/i.test(text)) plan = { ...plan, actions: plan.actions.filter((action) => action.kind !== "checkin") };
+    const explicitCheckin = /记下|记录|日记|打卡|\b(?:journal|diary|record|log|save|diario|registr\p{L}*|guarda\p{L}*|anota\p{L}*)\b/iu.test(text);
+    if (wantsOneSentence(text) && !explicitCheckin) plan = { ...plan, actions: plan.actions.filter((action) => action.kind !== "checkin") };
     if (webTurn.results.length) plan = { ...plan, actions: [] };
     // Screenshots to import are read in the background (minutes); the finished analysis is posted back here.
     const readingScreenshots = Boolean(chatImports && photoIds.length && plan.actions.some((action) => action.kind === "chat_import"));
@@ -322,14 +451,23 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     // Untrusted public pages can inform an answer, never grant a write. A later
     // explicit user turn can use the ordinary confirmation/action path.
     plan = { ...plan, actions: webTurn.results.length ? [] : plan.actions.filter((action) => !["web_read", "web_search", "chat_search", "memory_search", "chat_import"].includes(action.kind)) };
+    // This source and the reply are written in the same transaction as the user's original.
+    const keepReceipt = session.personId && !photoIds.length && !privateBoundary && !plan.actions.length
+      && !searches.length && !webTurn.results.length && isExplicitRememberRequest(text)
+      ? {
+        text: requiresReplyScopeCheck(text) || wantsDraftOnly(text) ? ""
+          : say(language, "原话已保存在这段私聊。", "Your original message is saved in this private chat.", "Tu mensaje original quedó en este chat privado."),
+        source: { channel: "me", conversationId: session.id, messageId: userMessage.id, date: localDay(userMessage.createdAt), personId: session.personId },
+      } : null;
     if (plan.actions.length) progress(plan.actions.every((action) => action.operation === "query") ? "checking_records" : "acting");
+    const planOptions = plan.unsupportedPremise ? [] : separateReplyOptions(plan.options);
     const changes = []; let partnerMessage = null; let raced = false; const pendingShares = []; const promiseAnswers = [];
     let delivery;
     let updated = await store.transaction("reminder-delivery", async (tx) => {
       chatSignal()?.throwIfAborted();
       await liveUser(tx, userId, true);
       const latest = await owned(tx, session.id, userId);
-      if (latest.messages.some((message) => message.itemId === itemId)) { raced = true; return latest; }
+      if (hasItemId(latest, itemId)) { raced = true; return latest; }
       if (latest.version !== session.version) throw fail(409, say(session.language, "已有新消息，请刷新后重试。", "A new message arrived. Refresh and retry.", "Hay un mensaje nuevo. Actualiza y vuelve a intentarlo."));
       const currentRecords = await available(tx, userId);
       const cards = []; const replies = []; let createdSpace = null; const handoffLines = []; let askBack = ""; const searched = [];
@@ -370,9 +508,10 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
             if (!date || (action.fields.date && date !== action.fields.date)) return false;
             return action.queryPeriod === "upcoming" ? date >= today : action.queryPeriod === "this_week" ? date >= monday.toISOString().slice(0, 10) && date <= sunday.toISOString().slice(0, 10) : true;
           }).slice(0, 20);
-          cards.push(...results.map(({ kind, record }) => card(kind, record, session.language)));
+          cards.push(...results.map(({ kind, record }) => card(kind, record, session.language, { displayTimezone: action.fields.timezone })));
           searched.push(results.length);
-          replies.push(say(session.language, `找到 ${results.length} 条你可以查看的记录。`, results.length === 1 ? "Found 1 record you can view." : `Found ${results.length} records you can view.`, results.length === 1 ? "Se encontró 1 registro que puedes ver." : `Se encontraron ${results.length} registros que puedes ver.`)); continue;
+          if (results.length !== 1) replies.push(say(session.language, `找到 ${results.length} 条记录。`, `Found ${results.length} records.`, `Se encontraron ${results.length} registros.`));
+          continue;
         }
         // Just me is where everything can start (founder 11-06): a plan or date for the two of them prepares a card, and only the
         // member's confirmation puts it on their shared calendar (space-confirm), like a shared memory.
@@ -442,7 +581,7 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
             if (item.visibility !== "private") throw fail(403, sharedOnly);
             record = action.operation === "archive" ? await archiveSpaceRecord(tx, { userId, collection: "spaceItems", id: item.id }) : await updateSpaceItem(tx, { userId, id: item.id, fields: { title: values.title ?? undefined, text: values.text ?? undefined, date: values.date ?? undefined, done: values.done ?? undefined } });
           }
-          cards.push(card(action.kind, record, session.language)); changes.push({ kind: action.kind, record });
+          cards.push(card(action.kind, record, session.language, { undoable: action.operation === "create" })); changes.push({ kind: action.kind, record });
           replies.push(action.operation === "archive" ? say(session.language, "已移走。", "Removed.", "Quitado.") : action.kind === "space" ? say(session.language, `已建好“${record.title}”，只有你能看到。`, `Created "${record.title}", visible only to you.`, `Creé «${record.title}», solo visible para ti.`) : say(session.language, "已放进去。", "Added.", "Añadido."));
           continue;
         }
@@ -453,9 +592,13 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
           if (!current) throw fail(404, "This private record is no longer available.");
           if (!Number.isSafeInteger(action.expectedVersion) || action.expectedVersion !== current.version) throw fail(409, "The record changed. Ask again with the current version.");
         }
-        let record;
+        let record, undoable = action.operation === "create";
         if (action.kind === "reminder") {
-          if (action.operation === "create") record = await reminderService.createReminder(userId, { title: values.title, localDateTime: values.localDateTime, timezone: values.timezone || session.timezone, frequency: values.frequency || "once" });
+          if (action.operation === "create") {
+            const created = await reminderService.createReminder(userId, { title: values.title, localDateTime: values.localDateTime, timezone: values.timezone || session.timezone, frequency: values.frequency || "once" }, { withDuplicate: true });
+            record = created.reminder;
+            undoable = !created.duplicate;
+          }
           else {
             const patch = { expectedVersion: action.expectedVersion };
             if (action.operation === "archive") patch.enabled = false;
@@ -493,11 +636,30 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
         changes.push({ kind: action.kind, record });
         // Someone who is hurting gets comfort, not paperwork (QA 11-26: a breakup answer ended in "已保存私人记录" and the
         // diary card). Their mood is still kept, as the founder wants; it just isn't announced under this answer.
-        if (action.kind === "checkin" && hurting(text)) continue;
-        cards.push(card(action.kind, record, session.language));
+        if (action.kind === "checkin" && !explicitCheckin && hurting(text)) continue;
+        cards.push(card(action.kind, record, session.language, { undoable }));
         if (action.kind === "reminder") {
-          const at = `${localTime(record.dueAt, record.timezone).replace("T", " ")} (${record.timezone})`;
-          replies.push(action.operation === "archive" ? say(session.language, "已暂停这条个人提醒。", "This personal reminder is paused.", "Este recordatorio personal está pausado.") : record.occurrenceOriginalDueAt ? say(session.language, `已保存个人提醒：${record.title}。仅下次为 ${at}，后续仍按原来的每周安排。`, `Saved personal reminder: ${record.title}. Only the next occurrence is ${at}; later reminders keep the original weekly schedule.`, `Recordatorio personal guardado: ${record.title}. Solo la próxima vez será ${at}; las siguientes mantienen el horario semanal original.`) : say(session.language, `已保存个人提醒：${record.title}，${at}${record.frequency === "weekly" ? "，每周重复" : ""}。`, `Saved personal reminder: ${record.title}, ${at}${record.frequency === "weekly" ? ", every week" : ""}.`, `Recordatorio personal guardado: ${record.title}, ${at}${record.frequency === "weekly" ? ", cada semana" : ""}.`));
+          const { localDateTime, timezone, timezoneLabel } = reminderDateTime(record, session.language);
+          const at = `${localDateTime.replace("T", " ")} (${timezoneLabel})`;
+          if (action.operation === "archive") {
+            replies.push(say(session.language, "已暂停这条个人提醒。", "This personal reminder is paused.", "Este recordatorio personal está pausado."));
+          } else if (record.occurrenceOriginalDueAt) {
+            replies.push(say(session.language, `已更新个人提醒「${record.title}」。仅下次为 ${at}，之后仍按原来的每周安排。`, `Updated personal reminder “${record.title}”. Only the next occurrence is ${at}. Later reminders keep the original weekly schedule.`, `Se actualizó el recordatorio personal «${record.title}». Solo la próxima vez será ${at}. Después conserva el horario semanal original.`));
+          } else {
+            const status = action.operation === "update" ? say(session.language, "已更新个人提醒", "Updated personal reminder", "Recordatorio personal actualizado") : say(session.language, "已保存个人提醒", "Saved personal reminder", "Recordatorio personal guardado");
+            let frequency = say(session.language, "仅一次", "one time", "una sola vez");
+            if (record.frequency === "weekly") {
+              const weekday = new Intl.DateTimeFormat(session.language, { timeZone: timezone, weekday: "long" }).format(new Date(record.dueAt));
+              frequency = say(session.language, `每${weekday}`, `every ${weekday}`, `cada ${weekday}`);
+            }
+            replies.push(say(session.language, `${status}：${record.title}，${at}，${frequency}。`, `${status}: ${record.title}, ${at}, ${frequency}.`, `${status}: ${record.title}, ${at}, ${frequency}.`));
+          }
+        } else if (action.kind === "checkin" && action.operation === "create" && explicitCheckin) {
+          const moods = { low: ["有点低落", "feeling low", "bajo"], mixed: ["说不清", "mixed", "mezclado"], okay: ["还好", "okay", "bien"], good: ["很好", "good", "bueno"] };
+          const mood = Object.hasOwn(moods, record.mood) ? say(session.language, ...moods[record.mood]) : "";
+          replies.push(mood
+            ? say(session.language, `已保存私人心情记录，心情是「${mood}」，没有发布到「我们俩」。`, `Saved as a private check-in with mood “${mood}”. It was not posted in Us.`, `Guardado como registro privado de ánimo: ${mood}. No se publicó en Nosotros.`)
+            : say(session.language, "已保存为私人心情记录，没有发布到「我们俩」。", "Saved as a private check-in. It was not posted in Us.", "Guardado como registro privado de ánimo. No se publicó en Nosotros."));
         } else replies.push(action.operation === "archive" ? say(session.language, "已归档这条私人记录。", "This private record is archived.", "Este registro privado está archivado.") : action.kind === "plan" ? say(session.language, "已保存私人计划草稿，尚未分享。", "Saved a private plan draft. It has not been shared.", "Se guardó un borrador de plan privado. No se ha compartido.") : say(session.language, "已保存私人记录，未授权 AI 在其他对话中使用。", "Saved privately, without permission for AI use in other conversations.", "Se guardó en privado, sin autorizar el uso de la IA en otras conversaciones."));
       }
       // Commit actions and a receipt-safe initial answer atomically. Audit only after commit,
@@ -506,40 +668,64 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
       // tends to restate the details or call it booked.
       // A turn that only looked things up and found nothing says so plainly: the model's own line often promised results
       // ("我来找找…结果会直接显示给你"), which left the person waiting for nothing, or invited a made-up memory (founder 11-07).
-      const foundNothing = searched.length && searched.length === plan.actions.length && searched.every((count) => count === 0);
+      const foundNothing = !privateBoundary && searched.length && searched.length === plan.actions.length && searched.every((count) => count === 0);
       const writeReceipts = plan.actions.some(action => action.operation !== "query") ? replies : [];
       const own = foundNothing ? say(session.language, "我这里没有找到这件事的记录，不想凭印象乱说。你愿意的话，跟我讲讲当时发生了什么，我帮你记下来。", "I have no record of that, and I'd rather not guess. If you like, tell me what happened and I'll keep it.", "No tengo ningún registro de eso y prefiero no inventar. Si quieres, cuéntame qué pasó y lo guardo.")
-        : handoffLines.length ? [...replies, ...handoffLines].filter(Boolean).join("\n") : finishReply(renderReply(plan), { request: text, language, formatChecked: true, receipts: writeReceipts, reminderWritten: changes.some(({ kind, record }) => kind === "reminder" && record.status === "active") }) || replies.join("\n");
-      const reply = (askBack && !cards.length ? askBack : [own, askBack].filter(Boolean).join("\n")) || say(session.language, "你想创建、查找还是修改什么？", "What would you like to create, find, or change?", "¿Qué quieres crear, buscar o cambiar?");
+        : handoffLines.length ? [...replies, ...handoffLines].filter(Boolean).join("\n") : finishReply(renderReply(planOptions.length ? { reply: plan.reply } : plan), { request: text, language, formatChecked: true, receipts: writeReceipts, reminderWritten: changes.some(({ kind, record }) => kind === "reminder" && record.status === "active") }) || replies.join("\n");
+      const reply = (askBack && !cards.length ? askBack : [own, askBack].filter(Boolean).join("\n")) || (planOptions.length || searched.length && cards.length ? "" : say(session.language, "你想创建、查找还是修改什么？", "What would you like to create, find, or change?", "¿Qué quieres crear, buscar o cambiar?"));
       const initialReply = readingScreenshots ? [...replies, ...handoffLines, askBack].filter(Boolean).join("\n") : reply;
-      const cited = citedReply([initialReply, webSourceText(webTurn.results, language)].filter(Boolean).join("\n\n"), recallSources);
+      const initialOptions = !readingScreenshots && !foundNothing && !handoffLines.length && (!askBack || cards.length) ? planOptions : [];
+      const quote = privateBoundary && sharedRecallQuery && !session.personId && !photoIds.length
+        ? await findSharedQuotation({ store: tx, userId, query: sharedRecallQuery, timezone: session.timezone }).catch(() => null) : null;
+      let cited;
+      if (quote) {
+        const speaker = quote.speaker || say(language, "一方", "One of you", "Una de las dos personas");
+        const intro = say(language, `我无法查看对方的私人助理笔记。你们的共享对话里，${speaker}说：`, `I can’t access your partner’s private notes. In your shared chat, ${speaker} said:`, `No puedo acceder a las notas privadas de tu pareja. En su chat compartido, ${speaker} dijo:`);
+        cited = { reply: `${intro}\n“${quote.text}”`, sources: [quote.source] };
+      } else cited = presentTurnReply([initialReply, webSourceText(webTurn.results, language)].filter(Boolean).join("\n\n"), initialOptions, keepReceipt);
       await screenText(cited.reply, "output");
-      const saved = await tx.updateRelationshipRecordForUser("privateAgentThreads", latest.id, userId, (draft) => { if (draft.version !== session.version) throw fail(409, "The conversation changed."); if (webTurn.results.length) draft.webFailures = webTurn.failures; draft.messages.push(userMessage, { id: randomUUID(), role: "assistant", text: cited.reply, ...(readingScreenshots ? { screenshotReplyTo: userMessage.id, screenshotStartedAt: userMessage.createdAt, ...(cited.reply ? { screenshotToolReceipt: cited.reply } : {}) } : {}), ...(cited.sources.length ? { sources: cited.sources } : {}), cards: cards.map(({ id, kind, version, text, digest, title, url, openOn }) => ({ id, kind, version, ...(kind === "partner_message" ? { text, digest, ...(openOn ? { openOn } : {}) } : kind === "link" ? { title, url } : ["space", "space_item"].includes(kind) ? { title } : {}) })), plannerQuestion: !plan.actions.length || Boolean(askBack) && !cards.length, createdAt: new Date().toISOString() }); keepMessages(draft, draft.messages); if (partnerMessage) draft.partnerMessage = partnerMessage; if (pendingShares.length) draft.pendingShares = [...(draft.pendingShares || []).filter((item) => !item.sharedAt).slice(-9), ...pendingShares]; if (promiseAnswers.length) draft.promiseLog = [...(draft.promiseLog || []), ...promiseAnswers].slice(-200); draft.version += 1; });
+      const cardReferences = cards.map(({ id, kind, version, text, digest, title, url, openOn, displayTimezone, undoable }) => ({
+        id, kind, version,
+        ...(kind === "partner_message" ? { text, digest, ...(openOn ? { openOn } : {}) } : kind === "link" ? { title, url } : ["space", "space_item"].includes(kind) ? { title } : {}),
+        ...(displayTimezone ? { displayTimezone } : {}), ...(undoable ? { undoable } : {}),
+      }));
+      const saved = await tx.updateRelationshipRecordForUser("privateAgentThreads", latest.id, userId, (draft) => { if (draft.version !== session.version) throw fail(409, "The conversation changed."); if (webTurn.results.length) draft.webFailures = webTurn.failures; draft.messages.push(userMessage, { id: randomUUID(), role: "assistant", text: cited.reply, ...(readingScreenshots ? { screenshotReplyTo: userMessage.id, screenshotStartedAt: userMessage.createdAt, ...(cited.reply ? { screenshotToolReceipt: cited.reply } : {}) } : {}), ...(cited.sources.length ? { sources: cited.sources } : {}), ...(cited.replyOptions ? { replyOptions: cited.replyOptions } : {}), cards: cardReferences, plannerQuestion: !plan.actions.length || Boolean(askBack) && !cards.length, createdAt: new Date().toISOString() }); keepMessages(draft, draft.messages); if (partnerMessage) draft.partnerMessage = partnerMessage; if (pendingShares.length) draft.pendingShares = [...(draft.pendingShares || []).filter((item) => !item.sharedAt).slice(-9), ...pendingShares]; if (promiseAnswers.length) draft.promiseLog = [...(draft.promiseLog || []), ...promiseAnswers].slice(-200); draft.version += 1; });
       if (!saved) throw fail(409, "The conversation was removed. Nothing was changed.");
       delivery = { replies, writeReceipts, cards, foundNothing, handoffLines, askBack, messageId: saved.messages.at(-1).id };
       chatSignal()?.throwIfAborted();
       return saved;
     });
-    if (!raced && !readingScreenshots && !delivery.foundNothing && !delivery.handoffLines.length) {
+    if (!raced && !privateBoundary && !readingScreenshots && !delivery.foundNothing && !delivery.handoffLines.length) {
       const receipts = { messages: delivery.replies, records: delivery.cards, changes: changes.map(({ kind, record }) => ({ kind, id: record.id, version: record.version, status: record.status })) };
       const unrelated = !plan.unsupportedPremise && plan.sourceBased === false && !asksToRecall(text) && !requiresReplyScopeCheck(text) && !plan.actions.length;
       // Asked for just the line to send: the draft alone, no analysis around it (wantsDraftOnly).
       const draftOnly = wantsDraftOnly(text) && typeof plan.sendableDraft === "string" && plan.sendableDraft.trim();
       // Light coach (default; LIGHT_COACH=0 turns it off. Founder 11-27; holdout5 dual eval: 56% vs 8% for the planner reply): a turn that changed nothing is answered by the main model
-      // in free text under a short brief with what Ourever remembers, instead of the planner's reply and its rewrite layers.
+      // under a short brief with what Ourever remembers, using its direct answer without a rewrite.
+      // The early reply cannot see a lookup selected later by the planner.
       // A check-in kept quietly from what they shared does not need the planner's reply; its card still shows (h4light: "已保存私人记录" read as noise).
-      const quietOnly = plan.actions.every((action) => action.kind === "checkin" && action.operation === "create");
-      const lightCoach = process.env.LIGHT_COACH !== "0" && quietOnly && !webTurn.results.length && !plan.unsupportedPremise
-        ? (await coachEarly) || ""
-        : "";
-      const audited = lightCoach || await prepareSourceReply(draftOnly ? "" : plan.reply, { unsupportedPremise: plan.unsupportedPremise, sendableDraft: plan.sendableDraft, activityDescription: plan.activityDescription,
+      // The early coach has not seen committed writes, so an explicit check-in uses the saved receipt.
+      const quietOnly = plan.actions.every((action) => !explicitCheckin && action.kind === "checkin" && action.operation === "create");
+      const coached = process.env.LIGHT_COACH !== "0" && quietOnly && !searches.length && !webTurn.results.length && !plan.unsupportedPremise
+        ? await coachEarly : null;
+      const coachOptions = separateReplyOptions(coached?.options);
+      const lightCoach = coachOptions.length ? coached.reply?.trim() || "" : renderReply(coached).trim();
+      const useCoach = Boolean(lightCoach || coachOptions.length);
+      const options = useCoach ? coachOptions : planOptions;
+      const audited = useCoach ? lightCoach : await prepareSourceReply(draftOnly && !options.length ? "" : plan.reply, { unsupportedPremise: plan.unsupportedPremise, sendableDraft: options.length ? null : plan.sendableDraft, activityDescription: plan.activityDescription,
         sources: [...replySources.filter((source) => source.kind !== "import" || plan.sourceBased !== false),
           ...(unrelated ? [] : historySources),
           ...(delivery.replies.length || changes.length ? [{ kind: "execution_receipt", text: JSON.stringify(receipts) }] : [])], request: text, language, context, mediator, check: false });
-      const own = lightCoach || finishReply(audited, { request: text, language, receipts: delivery.writeReceipts,
+      // A sourced answer and its structured message draft are separate deliverables. A generic
+      // one-sentence fallback would discard the draft after rendering the answer and draft together.
+      const hasSourcedDraft = webTurn.results.length > 0 && Boolean(plan.sendableDraft?.trim());
+      const own = useCoach ? lightCoach : finishReply(audited, { request: text, language, receipts: delivery.writeReceipts, formatChecked: Boolean(options.length || hasSourcedDraft),
         reminderWritten: changes.some(({ kind, record }) => kind === "reminder" && record.status === "active") }) || delivery.replies.join("\n");
-      const reply = delivery.askBack && !delivery.cards.length ? delivery.askBack : [own, delivery.askBack].filter(Boolean).join("\n");
-      const cited = citedReply([reply, webSourceText(webTurn.results, language)].filter(Boolean).join("\n\n"), recallSources);
+      const needsAnswer = delivery.askBack && !delivery.cards.length;
+      const reply = needsAnswer ? delivery.askBack : [own, delivery.askBack].filter(Boolean).join("\n");
+      const cited = presentTurnReply([reply, webSourceText(webTurn.results, language)].filter(Boolean).join("\n\n"), needsAnswer ? [] : options, keepReceipt);
+      const wording = useCoach ? coached : plan;
+      const copyableReply = options.length ? "" : citedReply(renderReply({ sendableDraft: wording?.sendableDraft, activityDescription: wording?.activityDescription })).reply;
       await screenText(cited.reply, "output");
       if (cited.reply) updated = await store.transaction("reminder-delivery", async tx => {
         await liveUser(tx, userId, true);
@@ -550,6 +736,9 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
           const message = draft.messages.find(message => message.id === delivery.messageId);
           if (!message) return;
           message.text = cited.reply;
+          if (copyableReply && cited.reply.includes(copyableReply)) message.copyableReply = copyableReply;
+          if (cited.replyOptions) message.replyOptions = cited.replyOptions;
+          else delete message.replyOptions;
           if (cited.sources.length) message.sources = cited.sources;
           else delete message.sources;
           draft.version += 1;
@@ -601,6 +790,7 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
       return tx.updateRelationshipRecordForUser("privateAgentThreads", session.id, userId, (draft) => {
         draft.messages[index].text = text;
         delete draft.messages[index].copyableReply;
+        delete draft.messages[index].replyOptions;
         draft.version += 1;
       });
     });
@@ -699,18 +889,19 @@ ${draft.openOn}` : draft.text).digest("hex") !== digest) throw fail(409, say(ses
   });
   // One tap takes back a private record Pinky made in this conversation (founder 11-07): it is archived, never deleted
   // outright, and only the member's own private records can be undone this way. Shared ones keep their own flows.
-  const UNDOABLE = new Set(["reminder", "checkin", "memory", "space_item"]);
   router.post("/assistant/sessions/:id/undo", async (req, res) => {
     const userId = req.auth.user.id, cardId = clean(req.body?.cardId, 80), kind = clean(req.body?.kind, 20);
     if (!UNDOABLE.has(kind)) throw fail(400, "This can't be undone here.");
     const saved = await store.transaction("reminder-delivery", async (tx) => {
       await liveUser(tx, userId, true);
       const session = await owned(tx, req.params.id, userId);
-      const made = session.messages.some((message) => message.role === "assistant" && (message.cards || []).some((item) => item.id === cardId && item.kind === kind));
+      const made = session.messages.filter((message) => message.role === "assistant").flatMap((message) => message.cards || [])
+        .findLast((item) => item.id === cardId && item.kind === kind && item.undoable === true);
       if (!made) throw fail(404, say(session.language, "没有找到这条记录。", "That record wasn't found.", "No se encontró ese registro."));
       if ((session.undone || []).some((item) => item.id === cardId)) return session;
       const record = await tx.getRelationshipRecordForUser(collections[kind], cardId, userId);
       if (!record || record.ownerUserId !== userId || record.visibility !== "private") throw fail(409, say(session.language, "这条已经分享了，要在原来的地方改。", "This one is shared now; change it where it lives.", "Esto ya está compartido; cámbialo donde está."));
+      if (record.version !== made.version) throw fail(409, say(session.language, "这条记录已经改过，请打开详情管理。", "This record has changed. Open its details to manage it.", "Este registro cambió. Abre sus detalles para gestionarlo."));
       const title = String(record.title || record.text || record.description || "").slice(0, 60);
       if (!record.archivedAt) await tx.updateRelationshipRecordForUser(collections[kind], record.id, userId, (draft) => { draft.status = "archived"; draft.archivedAt = new Date().toISOString(); draft.version += 1; });
       return tx.updateRelationshipRecordForUser("privateAgentThreads", session.id, userId, (draft) => { draft.undone = [...(draft.undone || []), { id: cardId, kind, title }].slice(-100); draft.version += 1; });

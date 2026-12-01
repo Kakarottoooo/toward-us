@@ -44,12 +44,13 @@ import { readView, saveView } from "./savedView";
 import { lazyScreen } from "../../lazyScreen";
 import { outbox } from "./outbox";
 import { relationshipEvents } from "../relationship/events";
+import { splitWebSourceFooter } from "./web-source-footer";
 
 type Channel = "me" | "us";
-type Card = { id: string; kind: string; title: string; text?: string | null; status: string; version: number; digest?: string; url?: string; localDateTime?: string; openOn?: string; shareKind?: "date" | "agreement" };
+type Card = { id: string; kind: string; title: string; text?: string | null; status: string; version: number; digest?: string; url?: string; localDateTime?: string; timezoneLabel?: string; undoable?: boolean; openOn?: string; shareKind?: "date" | "agreement" };
 type SpaceSummary = { id: string; title: string; layout: string; visibility: string; system?: string };
 type CallTranscript = { minutes: number; rows: Array<{ role: string; text: string }> };
-type PrivateMessage = { stopped?: boolean; itemId?: string; copyableReply?: string; screenshotPending?: boolean; sources?: ConversationSource[]; id: string; role: "user" | "assistant"; kind?: string; text: string; createdAt: string; cards?: Card[]; photoIds?: string[]; call?: CallTranscript; dateCheck?: { title: string; date: string }; dateAnswer?: { rating: "great" | "ok" | "meh"; told: boolean }; personId?: string };
+type PrivateMessage = { stopped?: boolean; itemId?: string; copyableReply?: string; replyOptions?: { intro: string; choices: Array<{label: string; text: string}> }; screenshotPending?: boolean; sources?: ConversationSource[]; id: string; role: "user" | "assistant"; kind?: string; text: string; createdAt: string; cards?: Card[]; photoIds?: string[]; call?: CallTranscript; dateCheck?: { title: string; date: string }; dateAnswer?: { rating: "great" | "ok" | "meh"; told: boolean }; personId?: string };
 type Attachment = { key: string; preview: string; id: string | null; failed?: boolean };
 type Session = { id: string; language: Language; timezone: string; version: number; messages: PrivateMessage[]; earlierPages?: number };
 type Ref = Partial<ConversationSource> & { type: string; id: string; version?: number; title?: string; url?: string; requestFor?: string; system?: string; openOn?: string };
@@ -72,8 +73,6 @@ const STOP_VOICE = /^(暂停|先停下|停止聆听|结束语音|stop listening|
 export const usHiddenKey = (userId: string) => `pinky-us-hidden:${userId}`;
 export const readUsHidden = (userId: string) => { try { return localStorage.getItem(usHiddenKey(userId)) === "1"; } catch { return false; } };
 
-// Private records Ourever made that one tap can take back (server: assistant-router UNDOABLE).
-const UNDOABLE = new Set(["reminder", "checkin", "memory", "space_item"]);
 // Back after this long away counts as opening the app again, so the fresh-start suggestions may show once more.
 const REOPEN_AFTER = 30 * 60_000;
 
@@ -705,7 +704,8 @@ ${text}` : text, target);
     if (!id || !pendingScreenshot || channel !== "me") return;
     // A solo account has no shared SSE stream. Check for the completed reply only while it is needed.
     const controller = new AbortController();
-    const deadline = Date.now() + 15 * 60_000;
+    const startedAt = Date.now();
+    const deadline = startedAt + 15 * 60_000;
     let delay = 2_000, timer = 0, fetching = false;
     const refresh = async () => {
       window.clearTimeout(timer);
@@ -720,7 +720,9 @@ ${text}` : text, target);
       } catch { /* A transient connection failure leaves the current reply on screen. */ }
       finally { fetching = false; }
       if (!controller.signal.aborted && Date.now() < deadline) {
-        delay = Math.min(15_000, delay * 2);
+        // Most screenshot answers arrive quickly once reading starts. Avoid hiding an answer behind a long poll.
+        const maxDelay = Date.now() - startedAt < 30_000 ? 4_000 : 15_000;
+        delay = Math.min(maxDelay, delay * 2);
         timer = window.setTimeout(refresh, delay);
       }
     };
@@ -734,6 +736,32 @@ ${text}` : text, target);
     };
   }, [channel, session?.id, pendingScreenshot]);
   const reloadSession = async () => { const active = sessionRef.current; if (!active) return; try { current((await relationshipApi<{ session: Session }>(`/api/assistant/sessions/${encodeURIComponent(active.id)}`)).session); } catch { /* The next event or poll refreshes it. */ } };
+  useEffect(() => {
+    if (paired || typeof EventSource !== "function") return;
+    const events = new EventSource("/api/relationship/events?scope=private");
+    let closed = false;
+    const refresh = async (id?: string) => {
+      if (!id) return;
+      // The save notice may arrive before the original send's response.
+      await queues.current.me;
+      if (closed || sessionRef.current?.id !== id) return;
+      try {
+        const { session: updated } = await relationshipApi<{ session: Session }>(`/api/assistant/sessions/${encodeURIComponent(id)}`);
+        if (!closed && sessionRef.current?.id === id && updated.version >= sessionRef.current.version) current(updated);
+      } catch { /* A reconnect or foreground refresh can pick up the receipt. */ }
+    };
+    const catchUp = () => { if (!document.hidden && navigator.onLine) void refresh(sessionRef.current?.id); };
+    events.addEventListener("open", catchUp);
+    events.addEventListener("relationship", (event) => {
+      try {
+        const { eventType, objectId } = JSON.parse((event as MessageEvent).data);
+        if (eventType === "assistant.updated" && typeof objectId === "string") void refresh(objectId);
+      } catch { /* Ignore malformed events. */ }
+    });
+    events.addEventListener("access-ended", () => { events.close(); accessChanged.current(); });
+    document.addEventListener("visibilitychange", catchUp);
+    return () => { closed = true; events.close(); document.removeEventListener("visibilitychange", catchUp); };
+  }, [paired, user.id]);
   const importChat = async (run: (session: string | null) => Promise<unknown>) => {
     setNotice(""); setPending((count) => ({ ...count, me: count.me + 1 }));
     try { const active = await ensureSession(); await run(active?.id || null); await reloadSession(); }
@@ -1100,7 +1128,7 @@ ${text}` : text, target);
     </article>;
     if (card.kind === "link" && card.url) return <div key={card.id} className="message-handoffs"><Handoff title={card.title} url={card.url} language={language} onOpen={open} /></div>;
     if (card.kind === "space_group") return <article key={card.id} className="conversation-card space-card"><header><ListBullets size={16} />{card.title || t("已放进空间", "Added to a space", "Añadido a un espacio")}</header>{card.text && <ul>{card.text.split("\n").map((line, index) => <li key={index}>{line}</li>)}</ul>}<div className="card-actions"><button onClick={() => open(card.url!)}>{t("打开", "Open", "Abrir")}<ArrowRight size={16} /></button></div></article>;
-    return <article key={`${card.kind}:${card.id}`} className="conversation-card"><header>{card.title}</header>{card.text && <p>{card.text}</p>}{card.localDateTime && <small className="card-when">{card.localDateTime.replace("T", " ")}</small>}{card.status !== "unavailable" && card.status !== "undone" && (card.url || UNDOABLE.has(card.kind)) && <div className="card-actions">{card.url && <button onClick={() => open(card.url!)}>{t("打开详情", "Open details", "Abrir detalles")}<ArrowRight size={16} /></button>}{UNDOABLE.has(card.kind) && <button disabled={busy} onClick={() => void undo(card)} data-testid="card-undo">{t("撤销", "Undo", "Deshacer")}</button>}</div>}</article>;
+    return <article key={`${card.kind}:${card.id}`} className="conversation-card"><header>{card.title}</header>{card.text && <p>{card.text}</p>}{card.localDateTime && <small className="card-when">{[card.localDateTime.replace("T", " "), card.timezoneLabel].filter(Boolean).join(" · ")}</small>}{card.status !== "unavailable" && card.status !== "undone" && (card.url || card.undoable) && <div className="card-actions">{card.url && <button onClick={() => open(card.url!)}>{t("打开详情", "Open details", "Abrir detalles")}<ArrowRight size={16} /></button>}{card.undoable && <button disabled={busy} onClick={() => void undo(card)} data-testid="card-undo">{t("撤销", "Undo", "Deshacer")}</button>}</div>}</article>;
   };
   // Several changes to one space in a turn read as one card: the space, what went in, one way to open it.
   const groupCards = (cards: Card[]) => cards.reduce<Card[]>((list, card) => {
@@ -1156,6 +1184,10 @@ ${text}` : text, target);
   };
   const timeGap = (previous: string | undefined, current: string | undefined) => current && !Number.isNaN(Date.parse(current)) && (!previous || Date.parse(current) - Date.parse(previous) > 30 * 60_000)
     ? <p className="conversation-time" role="separator" data-testid="message-time-gap"><time dateTime={current}>{stampLabel(current)}</time></p> : null;
+  const copyReply = async (text: string) => {
+    try { await navigator.clipboard.writeText(text); setNotice(t("已复制建议回复", "Suggested reply copied", "Respuesta sugerida copiada")); }
+    catch { setNotice(t("请长按回复文字并选择复制。", "Touch and hold the reply text, then choose Copy.", "Mantén pulsada la respuesta y elige Copiar.")); }
+  };
   const showTime = (id: string) => (event: { target: EventTarget }) => { if ((event.target as HTMLElement).closest("button, a, input, textarea, select, [role=menu], [role=dialog]")) return; setTimeOf((shown) => shown === id ? null : id); };
   const sharedMessage = (message: SharedMessage, index: number) => {
     const own = message.role === "member" && message.actorUserId === user.id;
@@ -1220,7 +1252,7 @@ ${text}` : text, target);
     const handoffs = message.role === "agent" ? message.refs.filter((ref) => ref.type === "link" && ref.url) : [];
     const from = message.role === "agent" ? "from-agent" : mine ? "from-me" : "from-partner";
     if (slot?.menu) slot.used = true;
-    const article = <article className={`conversation-message ${from}`}>{slot?.menu}{!continued && (author || message.kind === "relay") && <span>{author}{message.kind === "relay" && <em><LockKey size={13} />{t("本人确认后分享", "Shared after review", "Compartido tras revisarlo")}</em>}</span>}{!!message.photoIds?.length && <Photos ids={message.photoIds} language={language} />}{text && <p dir="auto">{message.role === "agent" ? <Linked text={text} /> : text}</p>}
+    const article = <article className={`conversation-message ${from}`}>{slot?.menu}{!continued && (author || message.kind === "relay") && <span>{author}{message.kind === "relay" && <em><LockKey size={13} />{t("本人确认后分享", "Shared after review", "Compartido tras revisarlo")}</em>}</span>}{!!message.photoIds?.length && <Photos ids={message.photoIds} language={language} />}{text && (message.role === "agent" ? <AssistantText text={text} language={language} /> : <p dir="auto">{text}</p>)}
       <RecallLinks sources={message.refs.filter((ref) => ref.type === "conversation" && ref.channel === "us" && ref.conversationId && ref.messageId) as ConversationSource[]} language={language} busy={recall.busy} onJump={(source) => void recall.jump(source)} />
       {!!links.length && <div className="message-links">{links.map((ref) => <button key={`${ref.type}:${ref.id}`} onClick={() => open(ref.system === "watched" ? "/?view=moments&watched=1" : ref.system === "moments" ? "/?view=moments" : ref.type === "space" ? `/?view=space&space=${encodeURIComponent(ref.id)}` : "/?view=upcoming")}>{ref.system === "watched" ? t("一起看过的", "Watched together", "Vistos juntos") : ref.system === "moments" ? t("回忆", "Moments", "Momentos") : ref.type === "space" ? ref.title || t("打开空间", "Open space", "Abrir espacio") : t(`日期：${ref.title || ""}`, `Date: ${ref.title || ""}`, `Fecha: ${ref.title || ""}`)}<ArrowRight size={15} /></button>)}</div>}
       {!!handoffs.length && <div className="message-handoffs">{handoffs.map((ref) => <Handoff key={ref.id} title={ref.title || ""} url={ref.url!} language={language} onOpen={open} />)}</div>}
@@ -1380,11 +1412,18 @@ ${text}` : text, target);
         const previous = privateMessages[index - 1];
         const canRegenerate = index >= shownEarlier.messages.length && message.role === "assistant" && ((index > shownEarlier.messages.length && previous?.role === "user") || (!previous && !session?.earlierPages)) && Boolean(message.text) && !message.screenshotPending && !message.stopped && !message.call && !message.kind;
         const actions = session ? <ReportReply messageMenu photoIds={message.photoIds} canReport={message.role === "assistant"} onRegenerate={canRegenerate ? () => regenerate("me", message.id) : undefined} rewriteBusy={generating.me} onStop={() => stopReply("me")} replyText={message.text || message.call?.rows.map(row => row.text).join("\n")} language={language} channel="me" conversationId={session.id} messageId={message.id} /> : null;
-        return <Fragment key={message.id}>{timeGap(privateMessages[index - 1]?.createdAt, message.createdAt)}{message.kind === "together_ask" ? <article key={message.id} className="conversation-message from-pinky together-ask" data-testid="together-ask">{actions}<p>{message.text}</p>{stage === "dating" && message.personId && !answered.includes(message.id) && <div className="together-ask-actions"><button type="button" className="card-primary" onClick={() => void answerTogether(message.id, message.personId!, true)} data-testid="together-yes">{t("是的", "Yes", "Sí")}</button><button type="button" className="card-secondary" onClick={() => void answerTogether(message.id, message.personId!, false)} data-testid="together-no">{t("还没有", "Not yet", "Aún no")}</button></div>}</article> : message.kind === "noted" ? (() => { const about = message.personId ? people.find((item) => item.id === message.personId) : null; return <div className="private-note-actions">{actions}<button key={message.id} type="button" className={`conversation-noted ${about ? "person-noted" : ""}`} onClick={() => { keyboard.hide(); if (about && thread !== about.id) openThread(about.id); else if (about) open(`/?view=people&person=${encodeURIComponent(about.id)}`); else onPrivacy("profile"); }} data-testid={about ? "person-noted" : "profile-noted"}><Heart size={14} weight="fill" /><span>{message.text}</span>{about && <span className="noted-open">{thread !== about.id ? t("去对话", "Open chat", "Ir al chat") : t("档案", "Page", "Ficha")}</span>}</button></div>; })() : <div key={message.id} className={`conversation-turn${message.role === "user" ? " from-me" : ""}`} onClick={showTime(message.id)}><article className={`conversation-message ${message.role === "user" ? "from-me" : "from-agent"}`} data-reply-id={message.role === "assistant" && (message.text || message.cards?.length) ? message.id : undefined}>{actions}{message.call && <CallRecord language={language} title="" call={message.call} />}{message.role === "assistant" && !message.call && <span className="assistant-byline">Ourever</span>}{!!message.photoIds?.length && <Photos ids={message.photoIds} language={language} />}{message.text && <p>{message.role === "assistant" ? <Linked text={message.text} /> : message.text}</p>}
-          {message.copyableReply && <button type="button" className="card-secondary" onClick={async () => {
-            try { await navigator.clipboard.writeText(message.copyableReply!); setNotice(t("已复制建议回复", "Suggested reply copied", "Respuesta sugerida copiada")); }
-            catch { setNotice(t("请长按回复文字并选择复制。", "Touch and hold the reply text, then choose Copy.", "Mantén pulsada la respuesta y elige Copiar.")); }
-          }}><Copy size={16} />{t("复制建议回复", "Copy suggested reply", "Copiar respuesta sugerida")}</button>}</article>{timeOf === message.id && <time className="message-time" dateTime={message.createdAt}>{stampLabel(message.createdAt)}</time>}<RecallLinks sources={message.sources} language={language} busy={recall.busy} onJump={(source) => void recall.jump(source)} />{cards}{message.dateCheck && !message.dateAnswer && <QuickReply language={language} busy={busy} testId="date-check-answers" options={([["great", "很开心", "Loved it", "Me encantó"], ["ok", "还行", "It was okay", "Estuvo bien"], ["meh", "不太行", "Not great", "No tanto"]] as const).map(([value, zh, en, es]) => ({ value, label: t(zh, en, es) }))} onAnswer={(rating) => void answerDate(message.id, rating)} />}{message.dateCheck && message.dateAnswer?.rating === "great" && !message.dateAnswer.told && paired && <div className="card-actions date-check-answers"><button disabled={busy} onClick={() => void tellPartner(message)} data-testid="date-check-tell"><Heart size={16} weight="fill" />{t(`也告诉${partnerName || "TA"}`, `Tell ${partnerName || "them"} too`, `Díselo a ${partnerName || "tu pareja"}`)}</button></div>}</div>}</Fragment>; })}</> :
+        return <Fragment key={message.id}>{timeGap(privateMessages[index - 1]?.createdAt, message.createdAt)}{message.kind === "together_ask" ? <article key={message.id} className="conversation-message from-pinky together-ask" data-testid="together-ask">{actions}<p>{message.text}</p>{stage === "dating" && message.personId && !answered.includes(message.id) && <div className="together-ask-actions"><button type="button" className="card-primary" onClick={() => void answerTogether(message.id, message.personId!, true)} data-testid="together-yes">{t("是的", "Yes", "Sí")}</button><button type="button" className="card-secondary" onClick={() => void answerTogether(message.id, message.personId!, false)} data-testid="together-no">{t("还没有", "Not yet", "Aún no")}</button></div>}</article> : message.kind === "noted" ? (() => { const about = message.personId ? people.find((item) => item.id === message.personId) : null; return <div className="private-note-actions">{actions}<button key={message.id} type="button" className={`conversation-noted ${about ? "person-noted" : ""}`} onClick={() => { keyboard.hide(); if (about && thread !== about.id) openThread(about.id); else if (about) open(`/?view=people&person=${encodeURIComponent(about.id)}`); else onPrivacy("profile"); }} data-testid={about ? "person-noted" : "profile-noted"}><Heart size={14} weight="fill" /><span>{message.text}</span>{about && <span className="noted-open">{thread !== about.id ? t("去对话", "Open chat", "Ir al chat") : t("档案", "Page", "Ficha")}</span>}</button></div>; })() : <div key={message.id} className={`conversation-turn${message.role === "user" ? " from-me" : ""}`} onClick={showTime(message.id)}><article className={`conversation-message ${message.role === "user" ? "from-me" : "from-agent"}`} data-reply-id={message.role === "assistant" && (message.text || message.cards?.length) ? message.id : undefined}>{actions}{message.call && <CallRecord language={language} title="" call={message.call} />}{message.role === "assistant" && !message.call && <span className="assistant-byline">Ourever</span>}{!!message.photoIds?.length && <Photos ids={message.photoIds} language={language} />}{message.replyOptions ? <>
+            {message.replyOptions.intro && <AssistantText text={message.replyOptions.intro} language={language} />}
+            {message.replyOptions.choices.map((choice) => <section key={choice.text} className="reply-option" aria-label={choice.label} data-testid="reply-option">
+              <header>{choice.label}</header><p dir="auto">{choice.text}</p>
+              <button type="button" className="card-secondary" aria-label={t(`复制${choice.label}`, `Copy ${choice.label}`, `Copiar ${choice.label}`)} onClick={() => void copyReply(choice.text)}>
+                <Copy size={16} />{t("复制", "Copy", "Copiar")}
+              </button>
+            </section>)}
+          </> : <>
+            {message.text && (message.role === "assistant" ? <AssistantText text={message.text} language={language} /> : <p>{message.text}</p>)}
+            {message.copyableReply && <button type="button" className="card-secondary" onClick={() => void copyReply(message.copyableReply!)}><Copy size={16} />{t("复制建议回复", "Copy suggested reply", "Copiar respuesta sugerida")}</button>}
+          </>}</article>{timeOf === message.id && <time className="message-time" dateTime={message.createdAt}>{stampLabel(message.createdAt)}</time>}<RecallLinks sources={message.sources} language={language} busy={recall.busy} onJump={(source) => void recall.jump(source)} />{cards}{message.dateCheck && !message.dateAnswer && <QuickReply language={language} busy={busy} testId="date-check-answers" options={([["great", "很开心", "Loved it", "Me encantó"], ["ok", "还行", "It was okay", "Estuvo bien"], ["meh", "不太行", "Not great", "No tanto"]] as const).map(([value, zh, en, es]) => ({ value, label: t(zh, en, es) }))} onAnswer={(rating) => void answerDate(message.id, rating)} />}{message.dateCheck && message.dateAnswer?.rating === "great" && !message.dateAnswer.told && paired && <div className="card-actions date-check-answers"><button disabled={busy} onClick={() => void tellPartner(message)} data-testid="date-check-tell"><Heart size={16} weight="fill" />{t(`也告诉${partnerName || "TA"}`, `Tell ${partnerName || "them"} too`, `Díselo a ${partnerName || "tu pareja"}`)}</button></div>}</div>}</Fragment>; })}</> :
         !paired ? invite : <>{together && !sharedMessages.length && usEmpty}
           {hasOlder && <button type="button" className="conversation-earlier" disabled={loadingOlder} onClick={() => void loadOlder()} data-testid="earlier-messages">{loadingOlder ? t("正在找…", "Loading…", "Cargando…") : t("更早的消息", "Earlier messages", "Mensajes anteriores")}</button>}
           <OlderWindow count={olderMessages.length} keyOf={(index) => sharedMessages[index]?.id || String(index)} render={(start, end) => sharedMessages.slice(start, end).map((message, offset) => sharedMessage(message, start + offset))} /><div ref={olderRef} className="conversation-seam" aria-hidden="true" />{sharedMessages.slice(olderMessages.length).map((message, index) => sharedMessage(message, index + olderMessages.length))}
@@ -1631,10 +1670,41 @@ export async function shrink(file: File): Promise<Blob> {
   } finally { URL.revokeObjectURL(url); }
 }
 
+function AssistantText({ text, language }: { text: string; language: Language }) {
+  const { body, receipt } = splitWebSourceFooter(text);
+  return <>
+    {body && <p dir="auto"><Linked text={body} /></p>}
+    {receipt && <details className="conversation-web-sources" onClick={(event) => event.stopPropagation()}>
+      <summary>{localized(language, "网页来源", "Web sources", "Fuentes web")}</summary>
+      <p><Linked text={receipt} /></p>
+    </details>}
+  </>;
+}
 /** Plain text with its web addresses turned into links that open outside the app; nothing else is interpreted. */
 function Linked({ text }: { text: string }) {
-  const parts = text.split(/(https?:\/\/[^\s<>()（）「」"'，。]+)/g);
-  return <>{parts.map((part, index) => index % 2 ? <a key={index} href={part} target="_blank" rel="noopener noreferrer">{part.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "").slice(0, 48)}{part.replace(/^https?:\/\/(www\.)?/, "").length > 48 ? "…" : ""}</a> : part)}</>;
+  const parts: ReactNode[] = [], starts = /https?:\/\//g, delimiters = /[\s<>（）「」"'，。]/u;
+  let offset = 0;
+  for (let match; (match = starts.exec(text)); ) {
+    const start = starts.lastIndex;
+    let end = start, depth = 0, opening = start;
+    for (; end < text.length; end++) {
+      const char = text[end];
+      if (delimiters.test(char) || (char === ")" && !depth)) break;
+      if (char === "(") {
+        if (!depth) opening = end;
+        depth++;
+      }
+      if (char === ")") depth--;
+    }
+    if (depth) end = opening;
+    starts.lastIndex = end;
+    const href = text.slice(match.index, end).replace(/[,.;:!?、；：！？]+$/u, "");
+    if (match.index + href.length <= start) continue;
+    const label = href.replace(/^https?:\/\/(www\.)?/, "");
+    parts.push(text.slice(offset, match.index), <a key={match.index} href={href} target="_blank" rel="noopener noreferrer">{label.replace(/\/$/, "").slice(0, 48)}{label.length > 48 ? "…" : ""}</a>);
+    offset = match.index + href.length;
+  }
+  return <>{parts}{text.slice(offset)}</>;
 }
 
 /** The live agreement drawn from its own fields: a distinct title, numbered terms, open points, then the status. */

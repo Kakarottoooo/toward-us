@@ -29,8 +29,11 @@ export async function reviewBatches({ packets, context, directory, seed, checkpo
         }));
         const values = raw.value?.verdicts;
         if (!Array.isArray(values) || values.length !== batch.length || new Set(values.map((row) => row.id)).size !== batch.length || batch.some((row) => !values.some((v) => v.id === row.id))) throw new Error("Incomplete batch verdicts");
-        const decoded = batch.map((row) => decodeVerdict(values.find((v) => v.id === row.id).verdict, row.pair.swap));
-        batch.forEach((row, index) => row.comparison.judges.push({ judge, swap: row.pair.swap, ...decoded[index], batch: `${judge}:${provider}:${offset}`, model: raw.model }));
+        for (const row of batch) {
+          const { verdict, ...flat } = values.find((value) => value.id === row.id);
+          try { row.comparison.judges.push({ judge, swap: row.pair.swap, ...decodeVerdict(verdict ?? flat, row.pair.swap), batch: `${judge}:${provider}:${offset}`, model: raw.model }); }
+          catch (error) { row.comparison.judges.push({ judge, error: error.message }); }
+        }
       } catch (error) { for (const row of batch) row.comparison.judges.push({ judge, error: error.message }); }
       await checkpoint();
       console.log(`Blind review ${judge}/${provider}: ${Math.min(offset + batchSize, pairs.length)}/${pairs.length} pairs`);

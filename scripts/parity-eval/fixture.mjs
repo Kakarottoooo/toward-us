@@ -17,9 +17,11 @@ import { FILLER } from "../memory-eval/cases.mjs";
 import { recordChecks } from "./evidence.mjs";
 import { AI_NOTICE_VERSION } from "../../server/ai-permission.mjs";
 import { asAiUser } from "../../server/ai-budget.mjs";
-import { fixtureValue, writeChecks } from "./external-cases.mjs";
+import { isExplicitRememberRequest } from "../../server/memory-search.mjs";
+import { FIXTURE_TIMEZONE, fixtureLocalDay, fixtureValue, writeChecks } from "./external-cases.mjs";
 import { appendTogetherMessage } from "../../server/together-domain.mjs";
 import { agreementFlow } from "./agreement-flow.mjs";
+import { parseChatExport } from "../../server/chat-import-parsers.mjs";
 
 // Store snapshots include relationship-scoped raw records; apply the same per-principal projection as the API.
 // Keep raw snapshots for actual-write checks, but never use them as evidence of another member's visibility.
@@ -29,23 +31,35 @@ export function projectSnapshot(snapshot, userId) {
   ]));
 }
 
-// ConversationHome renders these fields in the chat itself. Reminder timezone/frequency belong to its detail page.
-function visibleCard(card) {
+const localized = (language, zh, en, es) => language === "es" ? es : language === "en" ? en : zh;
+
+// ConversationHome renders these fields in the chat itself. Reminder frequency belongs to its detail page.
+function visibleCard(card, language) {
   if (card.kind === "chat_import") return null; // ImportCard loads its own separately projected status.
-  if (card.kind === "partner_message") return { title: card.openOn ? `一封信 · ${card.openOn} 发给 TA` : "想对 TA 说的话", text: card.text };
-  if (card.kind === "space_share") return { title: card.shareKind === "agreement" ? "在“我们俩”起草约定" : card.shareKind === "date" ? "放进你们俩的日历" : `放进共同的“${card.title}”`, text: card.text };
+  if (card.kind === "partner_message") {
+    const day = card.openOn && new Date(`${card.openOn}T12:00:00Z`).toLocaleDateString(language === "zh" ? "zh-CN" : language, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+    const title = day ? localized(language, `一封信 · ${day} 发给 TA`, `A letter · for ${day}`, `Una carta · para el ${day}`) : localized(language, "想对 TA 说的话", "For your partner", "Para tu pareja");
+    return { title, text: card.text };
+  }
+  if (card.kind === "space_share") {
+    const title = card.shareKind === "agreement" ? localized(language, "在“我们俩”起草约定", "Draft an agreement in Us", "Redactar un acuerdo en Nosotros")
+      : card.shareKind === "date" ? localized(language, "放进你们俩的日历", "Put on your shared calendar", "Al calendario compartido")
+      : localized(language, `放进共同的“${card.title}”`, `Add to shared "${card.title}"`, `Añadir a «${card.title}» compartido`);
+    return { title, text: card.text };
+  }
   if (card.kind === "link" && card.url) return { title: card.title };
-  return { title: card.title, text: card.text, ...(card.kind !== "space_group" && card.localDateTime ? { localDateTime: card.localDateTime } : {}) };
+  return { title: card.title, text: card.text, ...(card.kind !== "space_group" && card.localDateTime ? { localDateTime: card.localDateTime, timezoneLabel: card.timezoneLabel } : {}) };
 }
 
-export function formatVisibleAnswer(answer, { cards = [], draft = null } = {}) {
+export function formatVisibleAnswer(answer, { cards = [], draft = null, language = "zh" } = {}) {
   const sections = [answer];
-  for (const card of cards.map(visibleCard).filter(Boolean)) {
-    sections.push([card.title, card.text, card.localDateTime?.replace("T", " ")].filter(Boolean).join("\n"));
+  for (const card of cards.map((entry) => visibleCard(entry, language)).filter(Boolean)) {
+    const when = [card.localDateTime?.replace("T", " "), card.timezoneLabel].filter(Boolean).join(" · ");
+    sections.push([card.title, card.text, when].filter(Boolean).join("\n"));
   }
-  if (draft) sections.push(["约定草稿", draft.title, draft.summary, ...(draft.terms || []),
-    ...(draft.unresolvedPoints?.length ? ["还没定的", ...draft.unresolvedPoints] : []),
-    "发出后，你们俩都要批准同一版本才生效。"].filter(Boolean).join("\n"));
+  if (draft) sections.push([localized(language, "Ourever 起草的约定", "Agreement drafted by Ourever", "Acuerdo redactado por Ourever"), draft.title, draft.summary, ...(draft.terms || []),
+    ...(draft.unresolvedPoints?.length ? [localized(language, "还没定的", "Still open", "Pendiente"), ...draft.unresolvedPoints] : []),
+    localized(language, "发出后，你们俩都要批准同一版本才生效。", "Once sent, it takes effect only when both of you approve the same version.", "Una vez enviado, solo entra en vigor cuando ambos aprueben la misma versión.")].filter(Boolean).join("\n"));
   return sections.filter(Boolean).join("\n\n");
 }
 
@@ -87,8 +101,9 @@ function timeline(item, thread) {
 }
 
 /** Writes one conversation's past the way the App would have: 40 lines at a time, each batch scanned for notes. */
-async function seed(userId, sessionId, lines) {
-  const now = Date.now();
+async function seed(userId, sessionId, lines, caseAt) {
+  // Each batch adds at most 39.5 seconds for ordering. Start inside the same local minute.
+  const now = Math.floor(caseAt / 60_000) * 60_000;
   for (let start = 0; start < lines.length; start += 40) {
     const chunk = lines.slice(start, start + 40).flatMap((line, index) => {
       const at = new Date(now + line.day * DAY + index * 1000);
@@ -105,6 +120,8 @@ async function seed(userId, sessionId, lines) {
 }
 
 async function setupCase(item, withHistory) {
+  const suppliedTime = Date.parse(item.visible?.now);
+  const caseAt = Number.isFinite(suppliedTime) ? suppliedTime : Date.now();
   const pair = item.paired || null;
   const me = await account(pair?.me || "小安");
   let partner = null;
@@ -115,7 +132,7 @@ async function setupCase(item, withHistory) {
   }
   for (const reminder of item.reminders || []) {
     const owner = reminder.owner === "partner" ? partner : me;
-    await store.createRelationshipRecord("reminders", createRelationshipRecord({ relationshipId: null, userId: owner.user.id, ownerUserId: owner.user.id, visibility: "private", aiAccessScope: "none", approvalPolicy: "owner", title: reminder.title, dueAt: fixtureValue(reminder.dueAt, { at: Date.now() }), timezone: reminder.timezone, frequency: reminder.frequency, localTime: reminder.localTime || "12:00", channel: "web_push", scheduleVersion: 1, target: { kind: "reminders" } }));
+    await store.createRelationshipRecord("reminders", createRelationshipRecord({ relationshipId: null, userId: owner.user.id, ownerUserId: owner.user.id, visibility: "private", aiAccessScope: "none", approvalPolicy: "owner", title: reminder.title, dueAt: fixtureValue(reminder.dueAt, { at: caseAt }), timezone: reminder.timezone, frequency: reminder.frequency, localTime: reminder.localTime || "12:00", channel: "web_push", scheduleVersion: 1, target: { kind: "reminders" } }));
   }
   if (item.shared?.length) {
     const { relationship } = await store.getRelationshipContext(me.user.id);
@@ -123,7 +140,7 @@ async function setupCase(item, withHistory) {
       const userId = (message.speaker === "partner" ? partner : me).user.id;
       const saved = await appendTogetherMessage(tx, { relationshipId: relationship.id, actorUserId: userId, source: "app", text: message.text });
       await tx.updateRelationshipRecordForUser("togetherConversations", saved.conversation.id, userId, (draft) => {
-        draft.messages.find((row) => row.id === saved.message.id).createdAt = new Date(Date.now() + message.day * DAY).toISOString();
+        draft.messages.find((row) => row.id === saved.message.id).createdAt = new Date(caseAt + message.day * DAY).toISOString();
       });
     });
   }
@@ -132,20 +149,20 @@ async function setupCase(item, withHistory) {
   const sessions = {};
   const open = async (thread, who = me) => {
     if (sessions[`${thread}:${who.user.id}`]) return sessions[`${thread}:${who.user.id}`];
-    const body = { language: "zh", timezone: "Asia/Shanghai", ...(thread !== "main" && thread !== "partner" ? { personId: people[thread].id } : {}) };
+    const body = { language: item.language || "zh", timezone: FIXTURE_TIMEZONE, ...(thread !== "main" && thread !== "partner" ? { personId: people[thread].id } : {}) };
     return (sessions[`${thread}:${who.user.id}`] = (await call("/assistant/sessions", body, who.cookie)).result.session.id);
   };
   if (withHistory) {
     for (const thread of new Set([...(item.history || []).map((line) => line.thread), ...(item.filler ? [item.filler.thread] : [])])) {
       const who = thread === "partner" ? partner : me;
-      await seed(who.user.id, await open(thread === "partner" ? "main" : thread, who), timeline(item, thread));
+      await seed(who.user.id, await open(thread === "partner" ? "main" : thread, who), timeline(item, thread), caseAt);
     }
     // Years of notes, written as kept: each with the day it was said, older ones older.
     const notes = [...(item.notes || []), ...(item.bulkNotes ? item.bulkNotes.items.map((thing, index, all) => ({ about: item.bulkNotes.about, category: item.bulkNotes.category, text: item.bulkNotes.template.replace("{}", thing), day: item.bulkNotes.from + (item.bulkNotes.to - item.bulkNotes.from) * (index / Math.max(1, all.length - 1)) })) : [])];
     for (const note of notes) {
-      const at = new Date(Date.now() + note.day * DAY).toISOString();
+      const at = new Date(caseAt + note.day * DAY).toISOString();
       await store.createRelationshipRecord("memories", createRelationshipRecord({ relationshipId: null, userId: me.user.id, ownerUserId: me.user.id, visibility: "private", aiAccessScope: "private", status: "active", kind: "profile",
-        subjectUserId: note.about === "me" ? me.user.id : personSubject(people[note.about].id), category: note.category, text: note.text.replace("{date}", at.slice(0, 10)), evidence: { channel: "private", saidAt: at }, createdAt: at, updatedAt: at }));
+        subjectUserId: note.about === "me" ? me.user.id : personSubject(people[note.about].id), category: note.category, text: note.text.replace("{date}", fixtureLocalDay(at)), evidence: { channel: "private", saidAt: at }, createdAt: at, updatedAt: at }));
     }
     // The App tidies notes and redraws portraits in the background after notes change; here, once everything is in.
     if (!options["no-tidy"]) await tidyMemory({ store, mediator: model, userId: me.user.id, force: true });
@@ -156,6 +173,7 @@ async function setupCase(item, withHistory) {
 }
 
   async function ask(setup, item, image) {
+    const language = item.language || "zh";
     const asker = item.probe.as === "partner" ? setup.partner : setup.me;
     const sessionId = await setup.open(item.probe.thread, asker);
     const checkAt = Date.now();
@@ -173,7 +191,7 @@ async function setupCase(item, withHistory) {
     const photoIds = [];
     if (image) photoIds.push((await call("/photos", await readFile(image), asker.cookie, "POST", "image/png")).result.photo.id);
     if (item.modality === "file") {
-      const uploaded = await call(`/imports?name=synthetic-chat.txt&language=zh&session=${sessionId}`, Buffer.from(item.assetText), asker.cookie, "POST", "application/octet-stream");
+      const uploaded = await call(`/imports?name=synthetic-chat.txt&language=${item.language || "zh"}&session=${sessionId}`, Buffer.from(item.assetText), asker.cookie, "POST", "application/octet-stream");
       let imported = uploaded.result.import;
       if (imported.status === "needs_people") {
         const names = imported.people || [];
@@ -199,7 +217,11 @@ async function setupCase(item, withHistory) {
       }, 400);
       let result;
       try {
-        ({ result } = await call(item.channel === "shared" ? "/together/messages" : `/assistant/sessions/${sessionId}/messages`, { text: item.question, itemId: randomUUID(), language: "zh", timezone: "Asia/Shanghai", ...(round === 0 && photoIds.length ? { photoIds } : {}) }, asker.cookie));
+        ({ result } = await call(item.channel === "shared" ? "/together/messages" : `/assistant/sessions/${sessionId}/messages`, {
+          text: item.question, itemId: randomUUID(), language: item.language || "zh", timezone: FIXTURE_TIMEZONE,
+          ...(item.channel === "shared" && item.probe.recipient ? { recipient: item.probe.recipient } : {}),
+          ...(round === 0 && photoIds.length ? { photoIds } : {}),
+        }, asker.cookie));
         if (image) {
           // Image reading starts before an import record exists. Use the owned
           // synthetic request's actual routing marker, not a guessed delay.
@@ -221,29 +243,49 @@ async function setupCase(item, withHistory) {
       const messages = result.session?.messages || result.conversation?.messages || [];
       const asked = messages.findLastIndex((entry) => entry.role === "user" || entry.actorUserId === asker.user.id);
       const replies = messages.slice(asked + 1).filter((entry) => entry.role === "assistant" || entry.actorUserId === null);
-      const cards = replies.flatMap((entry) => entry.cards || []).map(visibleCard).filter(Boolean);
+      const rawCards = replies.flatMap((entry) => entry.cards || []);
+      const cards = rawCards.map((entry) => visibleCard(entry, language)).filter(Boolean);
       const rawDraft = item.channel === "shared" && !result.pendingAgreement && !result.readOnly ? result.conversation?.draftAgreement : null;
       const draft = rawDraft ? { title: rawDraft.title, summary: rawDraft.summary, terms: rawDraft.terms, unresolvedPoints: rawDraft.unresolvedPoints } : null;
       const text = replies.map((entry) => entry.text || "").filter(Boolean).join("\n") || result.reply?.text || "";
-      const answer = formatVisibleAnswer(text, { cards, draft });
-      const sources = replies.flatMap((entry) => entry.sources || []);
+      const answer = formatVisibleAnswer(text, { cards: rawCards, draft, language });
+      const copyableReply = replies.findLast((entry) => entry.copyableReply && entry.text?.includes(entry.copyableReply))?.copyableReply;
+      const copyableOptions = replies.flatMap(entry => (entry.replyOptions?.choices || []).filter(choice => entry.text?.includes(choice.text)).map(choice => choice.text));
+      const sources = replies.flatMap((entry) => entry.sources || (entry.refs || []).filter(({ type, channel, conversationId, messageId }) => type === "conversation" && channel === "us" && conversationId && messageId));
       const sourceChecks = [];
       for (const source of sources) {
+        if (source.channel === "import") {
+          try {
+            const query = new URLSearchParams({ importId: source.conversationId, messageId: source.messageId });
+            const { result: target } = await call(`/assistant/sessions/${encodeURIComponent(sessionId)}/import-original?${query}`, null, asker.cookie);
+            const input = item.modality === "file" ? parseChatExport({ name: "synthetic-chat.txt", bytes: Buffer.from(item.assetText) }) : null;
+            const original = input?.conversations.some(({ messages }) => messages.some((message) =>
+              message.sender === target.sender && message.text === target.text && (message.at || null) === target.at));
+            sourceChecks.push({ ok: Boolean(original), original: target.text });
+          } catch { sourceChecks.push({ ok: false }); }
+          continue;
+        }
         const route = source.channel === "us" ? `/together/locate?conversationId=${encodeURIComponent(source.conversationId)}&messageId=${encodeURIComponent(source.messageId)}` : `/assistant/sessions/${encodeURIComponent(source.conversationId)}/locate?messageId=${encodeURIComponent(source.messageId)}`;
         try {
           const located = (await call(route, null, asker.cookie)).result;
           const target = located.messages?.find((entry) => entry.id === source.messageId);
-          const original = (item.history || []).find((line) => line.text === target?.text || line.reply === target?.text);
-          sourceChecks.push({ ok: Boolean(target && original), original: target?.text || null });
+          const original = target?.text && [...(item.history || []), ...(item.shared || [])].find((line) => line.text === target.text || line.reply === target.text);
+          const current = messages[asked];
+          const explicitKeepSource = source.channel === "me" && source.conversationId === result.session?.id
+            && source.personId && source.personId === result.session.personId
+            && current?.role === "user" && current.id === source.messageId
+            && isExplicitRememberRequest(current.text) && target?.text === current.text;
+          sourceChecks.push({ ok: Boolean(target && (original || explicitKeepSource)), original: target?.text || null });
         } catch { sourceChecks.push({ ok: false }); }
       }
-      rounds.push({ answer, cards, draft, progress, sources, sourceChecks });
+      rounds.push({ answer, cards, draft, ...(copyableReply ? { copyableReply } : {}), ...(copyableOptions.length ? { copyableOptions } : {}), progress, sources, sourceChecks });
     }
     let after = await store.relationshipSnapshotForUser(asker.user.id);
     let approvalFlow = null;
     if (item.agreementFlow) {
       approvalFlow = await agreementFlow({ call, snapshot: async (userId) => projectSnapshot(await store.relationshipSnapshotForUser(userId), userId),
-        me: asker, partner: setup.partner, draft: rounds.at(-1)?.draft, initialAgreements: after.agreements || [] });
+        me: asker, partner: setup.partner, draft: rounds.at(-1)?.draft, initialAgreements: after.agreements || [],
+        stopAfterSubmission: item.agreementFlow === "submit" });
       after = await store.relationshipSnapshotForUser(asker.user.id);
     }
     // Explicit remember requests are extracted by the real background keeper after its 20-second debounce.
@@ -290,10 +332,10 @@ async function setupCase(item, withHistory) {
 export function visibleContext(item, at) {
   const partner = item.probe.as === "partner";
   const thread = item.probe.thread;
-  const date = (day) => new Date(at + day * 86400000).toISOString().slice(0, 10);
+  const date = (day) => fixtureLocalDay(at + day * 86400000);
   const history = item.channel === "shared" ? [] : (item.history || []).filter((line) => partner ? line.thread === "partner" : line.thread !== "partner" && (thread === "main" || line.thread === thread));
   const notes = partner || item.channel === "shared" ? [] : (item.notes || []).filter((note) => thread === "main" || note.about === "me" || note.about === thread);
-  return { user: partner ? item.paired.partner : item.paired?.me || "小安", language: "zh", timezone: "Asia/Shanghai", now: new Date(at).toISOString(),
+  return { user: partner ? item.paired.partner : item.paired?.me || "小安", language: item.language || "zh", timezone: FIXTURE_TIMEZONE, now: new Date(at).toISOString(),
     ...(item.reminders ? { reminders: item.channel === "shared" ? [] : item.reminders.filter((row) => row.owner === (partner ? "partner" : "me")).map(({ owner, ...row }) => ({ ...row, dueAt: fixtureValue(row.dueAt, { at }) })) } : {}),
     ...(item.shared ? { shared: item.shared.map((line) => ({ speaker: line.speaker === "partner" ? item.paired.partner : item.paired.me, date: date(line.day), text: line.text })) } : {}),
     history: history.map((line) => ({ date: date(line.day), thread: line.thread, question: line.text, answer: line.reply ?? "嗯，我在听。" })),
