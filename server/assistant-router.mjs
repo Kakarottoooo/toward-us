@@ -83,7 +83,17 @@ function reminderDateTime(record, language, displayTimezone) {
   return { localDateTime: localTime(record.dueAt, timezone), timezone, timezoneLabel };
 }
 
-const hurting = (value) => /难受|难过|伤心|委屈|想哭|哭了|心痛|心碎|崩溃|分手|好累|撑不住|upset|it hurts|heartbroken|broke up|so sad|crying|triste|me duele|lloro|rompimos/i.test(String(value || ""));
+const asksToSaveRecord = (text) => isExplicitRememberRequest(text)
+  || /(?:^|[。！？.!?]\s*)(?:(?:请|麻烦)?\s*(?:帮我\s*)?(?:记录|写进.{0,6}日记|打(?:个)?卡)|(?:(?:can|could|would) you |please )?(?:record|log|save|journal|note down)\b|(?:por favor,?\s+)?(?:registra|guarda)(?=\s|[：:,，]|$))/iu.test(text);
+
+function recordReceiptTitle(kind, record, request, language, requestedTitle) {
+  const normalize = (value) => String(value ?? "").replace(/\s+/gu, " ").trim();
+  const title = normalize(record.title || requestedTitle);
+  if (title && [...title].length <= 40 && title.toLowerCase() !== normalize(request).toLowerCase()) return title;
+  return kind === "checkin"
+    ? say(language, "已保存心情", "Saved check-in", "Registro de ánimo guardado")
+    : say(language, "已保存记录", "Saved record", "Registro guardado");
+}
 
 export function createAssistantRouter({ store, mediator, reminderService, emit = () => {}, chatImports = null, activity = null, promises = null, profile = null }) {
   const router = express.Router();
@@ -112,18 +122,29 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
       ...(message.replyOptions ? { replyOptions: { ...message.replyOptions, choices: message.replyOptions.choices.map((choice) =>
         replyIncludesDraft(message.replyOptions.intro, choice.text) ? { ...choice, copyOnly: true } : choice) } } : {}),
       id: message.id, role: message.role, text: message.screenshotCoachAnswer ? message.text : visibleAssistantText(message, session.messages[index - 1]), ...(message.copyableReply ? { copyableReply: message.copyableReply } : {}), ...(screenshotPending(message) ? { screenshotPending: true } : {}), ...(message.screenshotOutcome === "stopped" ? { stopped: true } : {}), createdAt: message.createdAt, ...(message.itemId ? { itemId: message.itemId } : {}), ...(["noted", "together_ask"].includes(message.kind) ? { kind: message.kind, ...(message.personId ? { personId: message.personId } : {}) } : {}), ...(message.call ? { call: message.call } : {}), ...(message.dateCheck ? { dateCheck: { title: message.dateCheck.title, date: message.dateCheck.date } } : {}), ...(message.dateAnswer ? { dateAnswer: { rating: message.dateAnswer.rating, told: Boolean(message.dateAnswer.toldAt) } } : {}), ...(message.photoIds?.length ? { photoIds: message.photoIds } : {}),
-      ...(message.cards ? { cards: message.cards.map((reference) => {
+      ...(message.cards ? { cards: message.cards.flatMap((reference) => {
         if (reference.kind === "link") return { id: reference.id, kind: "link", version: 1, title: reference.title, url: reference.url, status: "active" };
         if (reference.kind === "chat_import") return { id: reference.id, kind: "chat_import", version: 1, title: reference.title, status: "active", url: `/?view=import&import=${encodeURIComponent(reference.id)}` };
         if (reference.kind === "space_share") { const share = (session.pendingShares || []).find((item) => item.cardId === reference.id); return share ? { id: share.cardId, kind: "space_share", version: 1, title: share.spaceTitle, text: [share.title, share.text, share.date].filter(Boolean).join(" · "), photoId: share.photoId || null, digest: share.digest, status: share.sharedAt ? "shared" : "draft", url: share.kind === "date" ? "/?view=upcoming" : share.kind === "agreement" ? "/?channel=us" : share.album === "moments" ? "/?view=moments" : `/?view=space&space=${encodeURIComponent(share.spaceId)}`, ...(["date", "agreement"].includes(share.kind) ? { shareKind: share.kind } : {}) } : { id: reference.id, kind: "space_share", version: 1, status: "unavailable", title: "" }; }
         if (reference.kind === "partner_message") return { id: reference.id, kind: "partner_message", version: reference.version, title: say(session.language, "想对TA说的话", "Message for your partner", "Mensaje para tu pareja"), text: reference.text, digest: reference.digest, ...(reference.openOn ? { openOn: reference.openOn } : {}), status: session.partnerMessage?.cardId !== reference.id ? "superseded" : session.partnerMessage.sharedAt ? "shared" : "draft" };
+        const current = records.find(({ kind, record }) => kind === reference.kind && record.id === reference.id);
+        const previous = session.messages[index - 1];
+        let receiptTitle = reference.receiptTitle;
+        // Old check-in creates have an undo flag. Old cards that echoed the preceding message can also be recognized on read.
+        if (reference.kind === "checkin" && !receiptTitle && previous?.role === "user"
+          && (reference.undoable || current?.record.text === previous.text)) {
+          if (!asksToSaveRecord(previous.text)) return [];
+          receiptTitle = recordReceiptTitle("checkin", current?.record || {}, previous.text, session.language);
+        }
         // Undone in one tap (founder 11-07, save time): the record is archived and the card says so.
         const undone = (session.undone || []).find((item) => item.id === reference.id);
-        if (undone) return { id: reference.id, kind: reference.kind, version: reference.version, status: "undone", title: say(session.language, `已撤销：${undone.title}`, `Undone: ${undone.title}`, `Deshecho: ${undone.title}`) };
-        const current = records.find(({ kind, record }) => kind === reference.kind && record.id === reference.id);
+        if (undone) {
+          const title = receiptTitle || undone.title;
+          return { id: reference.id, kind: reference.kind, version: reference.version, status: "undone", title: say(session.language, `已撤销：${title}`, `Undone: ${title}`, `Deshecho: ${title}`) };
+        }
         if (!current && reference.title) return { id: reference.id, kind: reference.kind, version: reference.version, status: "unavailable", title: say(session.language, `已移走：${reference.title}`, `Removed: ${reference.title}`, `Quitado: ${reference.title}`) };
         return current ? card(current.kind, current.record, session.language, {
-          displayTimezone: reference.displayTimezone, undoable: reference.undoable === true && reference.version === current.record.version && current.record.visibility === "private",
+          displayTimezone: reference.displayTimezone, receiptTitle, undoable: reference.undoable === true && reference.version === current.record.version && current.record.visibility === "private",
         }) : { id: reference.id, kind: reference.kind, version: reference.version, status: "unavailable", title: say(session.language, "记录已归档或不可用", "Record archived or unavailable", "Registro archivado o no disponible") };
       }) } : {}),
     })) };
@@ -215,9 +236,9 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     }
     return records.sort((a, b) => b.record.updatedAt.localeCompare(a.record.updatedAt));
   }
-  const card = (kind, record, language, { displayTimezone, undoable = false } = {}) => ({
-    id: record.id, kind, title: record.title || record.draft?.title || (kind === "space" ? "" : record.description) || say(language, kind === "memory" ? "私人记忆" : "日常记录", kind === "memory" ? "Private memory" : "Daily check-in", kind === "memory" ? "Recuerdo privado" : "Registro diario"),
-    text: record.text || record.draft?.shareableSummary || record.summary || (kind === "space" ? record.description : null) || null, status: record.status, version: record.version,
+  const card = (kind, record, language, { displayTimezone, receiptTitle, undoable = false } = {}) => ({
+    id: record.id, kind, title: receiptTitle || record.title || record.draft?.title || (kind === "space" ? "" : record.description) || say(language, kind === "memory" ? "私人记忆" : "日常记录", kind === "memory" ? "Private memory" : "Daily check-in", kind === "memory" ? "Recuerdo privado" : "Registro diario"),
+    text: receiptTitle ? null : record.text || record.draft?.shareableSummary || record.summary || (kind === "space" ? record.description : null) || null, status: record.status, version: record.version,
     // The memory albums open as Moments, under their own name in every language.
     ...(kind === "space" && record.system === "moments" ? { title: say(language, "回忆", "Moments", "Momentos") } : {}),
     ...(kind === "space" && record.system === "watched" ? { title: say(language, "一起看过的", "Watched together", "Vistos juntos") } : {}),
@@ -445,8 +466,9 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     const privateBoundary = isPrivateBoundaryReply(plan.reply);
     // A short conversational acknowledgement is not consent to create a mood
     // card; an explicit diary/recording request still keeps its normal action.
-    const explicitCheckin = /记下|记录|日记|打卡|\b(?:journal|diary|record|log|save|diario|registr\p{L}*|guarda\p{L}*|anota\p{L}*)\b/iu.test(text);
-    if (wantsOneSentence(text) && !explicitCheckin) plan = { ...plan, actions: plan.actions.filter((action) => action.kind !== "checkin") };
+    const journalMention = /记下|记录|日记|打卡|\b(?:journal|diary|record|log|save|diario|registr\p{L}*|guarda\p{L}*|anota\p{L}*)\b/iu.test(text);
+    if (wantsOneSentence(text) && !journalMention) plan = { ...plan, actions: plan.actions.filter((action) => action.kind !== "checkin") };
+    const explicitSave = asksToSaveRecord(text);
     if (webTurn.results.length) plan = { ...plan, actions: [] };
     // Screenshots to import are read in the background (minutes); the finished analysis is posted back here.
     const readingScreenshots = Boolean(chatImports && photoIds.length && plan.actions.some((action) => action.kind === "chat_import"));
@@ -474,6 +496,11 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
       if (latest.version !== session.version) throw fail(409, say(session.language, "已有新消息，请刷新后重试。", "A new message arrived. Refresh and retry.", "Hay un mensaje nuevo. Actualiza y vuelve a intentarlo."));
       const currentRecords = await available(tx, userId);
       const cards = []; const replies = []; let createdSpace = null; const handoffLines = []; let askBack = ""; const searched = [];
+      const addRecordCard = (action, record, undoable) => {
+        const compact = explicitSave && action.operation !== "archive" && ["checkin", "memory", "space_item"].includes(action.kind);
+        const receiptTitle = compact ? recordReceiptTitle(action.kind, record, text, session.language, action.fields.title) : undefined;
+        cards.push({ ...card(action.kind, record, session.language, { undoable, receiptTitle }), receiptTitle });
+      };
       for (const action of plan.actions) {
         if (action.kind === "promise") {
           if (!context.openPromises.some((promise) => promise.id === action.targetId)) throw fail(404, "This promise is no longer open.");
@@ -584,7 +611,7 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
             if (item.visibility !== "private") throw fail(403, sharedOnly);
             record = action.operation === "archive" ? await archiveSpaceRecord(tx, { userId, collection: "spaceItems", id: item.id }) : await updateSpaceItem(tx, { userId, id: item.id, fields: { title: values.title ?? undefined, text: values.text ?? undefined, date: values.date ?? undefined, done: values.done ?? undefined } });
           }
-          cards.push(card(action.kind, record, session.language, { undoable: action.operation === "create" })); changes.push({ kind: action.kind, record });
+          addRecordCard(action, record, action.operation === "create"); changes.push({ kind: action.kind, record });
           replies.push(action.operation === "archive" ? say(session.language, "已移走。", "Removed.", "Quitado.") : action.kind === "space" ? say(session.language, `已建好“${record.title}”，只有你能看到。`, `Created "${record.title}", visible only to you.`, `Creé «${record.title}», solo visible para ti.`) : say(session.language, "已放进去。", "Added.", "Añadido."));
           continue;
         }
@@ -637,10 +664,9 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
         }
         await tx.createRelationshipRecord("consentEvents", privateRecord(userId, { status: "recorded", objectId: record.id, objectType: action.kind, eventType: `assistant.${action.kind}.${action.operation}`, sourceVersion: record.version }));
         changes.push({ kind: action.kind, record });
-        // Someone who is hurting gets comfort, not paperwork (QA 11-26: a breakup answer ended in "已保存私人记录" and the
-        // diary card). Their mood is still kept, as the founder wants; it just isn't announced under this answer.
-        if (action.kind === "checkin" && !explicitCheckin && hurting(text)) continue;
-        cards.push(card(action.kind, record, session.language, { undoable }));
+        // Automatic mood entries stay in Moments. Only requested saves get a chat receipt.
+        if (action.kind === "checkin" && action.operation !== "archive" && !explicitSave) continue;
+        addRecordCard(action, record, undoable);
         if (action.kind === "reminder") {
           const { localDateTime, timezone, timezoneLabel } = reminderDateTime(record, session.language);
           const at = `${localDateTime.replace("T", " ")} (${timezoneLabel})`;
@@ -657,7 +683,7 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
             }
             replies.push(say(session.language, `${status}：${record.title}，${at}，${frequency}。`, `${status}: ${record.title}, ${at}, ${frequency}.`, `${status}: ${record.title}, ${at}, ${frequency}.`));
           }
-        } else if (action.kind === "checkin" && action.operation === "create" && explicitCheckin) {
+        } else if (action.kind === "checkin" && action.operation === "create" && explicitSave) {
           const moods = { low: ["有点低落", "feeling low", "bajo"], mixed: ["说不清", "mixed", "mezclado"], okay: ["还好", "okay", "bien"], good: ["很好", "good", "bueno"] };
           const mood = Object.hasOwn(moods, record.mood) ? say(session.language, ...moods[record.mood]) : "";
           replies.push(mood
@@ -687,10 +713,11 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
         cited = { reply: `${intro}\n“${quote.text}”`, sources: [quote.source] };
       } else cited = presentTurnReply([initialReply, webSourceText(webTurn.results, language)].filter(Boolean).join("\n\n"), initialOptions, keepReceipt);
       await screenText(cited.reply, "output");
-      const cardReferences = cards.map(({ id, kind, version, text, digest, title, url, openOn, displayTimezone, undoable }) => ({
+      const cardReferences = cards.map(({ id, kind, version, text, digest, title, url, openOn, displayTimezone, undoable, receiptTitle }) => ({
         id, kind, version,
         ...(kind === "partner_message" ? { text, digest, ...(openOn ? { openOn } : {}) } : kind === "link" ? { title, url } : ["space", "space_item"].includes(kind) ? { title } : {}),
         ...(displayTimezone ? { displayTimezone } : {}), ...(undoable ? { undoable } : {}),
+        ...(receiptTitle ? { receiptTitle } : {}),
       }));
       const saved = await tx.updateRelationshipRecordForUser("privateAgentThreads", latest.id, userId, (draft) => { if (draft.version !== session.version) throw fail(409, "The conversation changed."); if (webTurn.results.length) draft.webFailures = webTurn.failures; draft.messages.push(userMessage, { id: randomUUID(), role: "assistant", text: cited.reply, ...(readingScreenshots ? { screenshotReplyTo: userMessage.id, screenshotStartedAt: userMessage.createdAt, ...(cited.reply ? { screenshotToolReceipt: cited.reply } : {}) } : {}), ...(cited.sources.length ? { sources: cited.sources } : {}), ...(cited.replyOptions ? { replyOptions: cited.replyOptions } : {}), cards: cardReferences, plannerQuestion: !plan.actions.length || Boolean(askBack) && !cards.length, createdAt: new Date().toISOString() }); keepMessages(draft, draft.messages); if (partnerMessage) draft.partnerMessage = partnerMessage; if (pendingShares.length) draft.pendingShares = [...(draft.pendingShares || []).filter((item) => !item.sharedAt).slice(-9), ...pendingShares]; if (promiseAnswers.length) draft.promiseLog = [...(draft.promiseLog || []), ...promiseAnswers].slice(-200); draft.version += 1; });
       if (!saved) throw fail(409, "The conversation was removed. Nothing was changed.");
@@ -706,9 +733,9 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
       // Light coach (default; LIGHT_COACH=0 turns it off. Founder 11-27; holdout5 dual eval: 56% vs 8% for the planner reply): a turn that changed nothing is answered by the main model
       // under a short brief with what Ourever remembers, using its direct answer without a rewrite.
       // The early reply cannot see a lookup selected later by the planner.
-      // A check-in kept quietly from what they shared does not need the planner's reply; its card still shows (h4light: "已保存私人记录" read as noise).
+      // A quiet check-in create can use the direct coach answer.
       // The early coach has not seen committed writes, so an explicit check-in uses the saved receipt.
-      const quietOnly = plan.actions.every((action) => !explicitCheckin && action.kind === "checkin" && action.operation === "create");
+      const quietOnly = plan.actions.every((action) => !explicitSave && action.kind === "checkin" && action.operation === "create");
       const coached = process.env.LIGHT_COACH !== "0" && quietOnly && !searches.length && !webTurn.results.length && !plan.unsupportedPremise
         ? await coachEarly : null;
       const coachOptions = separateReplyOptions(coached?.options);
