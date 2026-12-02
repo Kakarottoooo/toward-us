@@ -4,7 +4,7 @@ import { chatSignal } from "./chat-response.mjs";
 import { withoutScreenshotPreamble, screenshotTurnMessages, visibleAssistantText } from "./screenshot-turn.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mediaDirectory } from "./media-dir.mjs";
-import { finishReply, joinSentences, renderReply, replyFormatRequirements, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
+import { finishReply, joinSentences, renderReply, replyFormatRequirements, replyIncludesDraft, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
 import { prepareSourceReply } from "./source-reply.mjs";
 import { sourceChronology } from "./source-chronology.mjs";
 import { mkdir, readFile, writeFile, rm, copyFile } from "node:fs/promises";
@@ -451,28 +451,34 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
       const request = turns.find((message) => message.id === record.screenshotMessageId && message.role === "user");
       answeredScreenshot = turns.some((message) => message.screenshotAnswerTo === record.screenshotMessageId && message.screenshotOutcome === "answered");
       if (request?.text && !answeredScreenshot) {
-        let text, copyableReply, screenshotOutcome = "answered";
+        let text, copyableReply, screenshotCoachAnswer = false, screenshotOutcome = "answered";
         try {
-          const usable = (answer) => typeof answer?.reply === "string" && (withoutScreenshotPreamble(answer.reply).trim() || answer.sendableDraft?.trim());
+          const replyBody = (answer) => (answer.screenshotCoachAnswer ? answer.reply : withoutScreenshotPreamble(answer.reply)).trim();
+          const usable = (answer) => typeof answer?.reply === "string" && (replyBody(answer) || answer.sendableDraft?.trim());
           const answer = screenshotAdvice?.language === record.language && usable(screenshotAdvice) ? screenshotAdvice : await mediator.answerScreenshot({ question: request.text, names, ...(await knownAbout(record.ownerUserId, record.personId || null)), transcript: messages.map((message) => `${message.role === "me" ? "[you] " : "[partner] "}${screenshotTimeLabel(message)}${line(message)}`).join("\n").slice(0, 40_000) }, record.language);
           if (!usable(answer)) throw new Error("No substantive screenshot answer");
           // Asked for just the line to send: the draft alone, no analysis around it (wantsDraftOnly).
           // SKIP_SCREENSHOT_REWRITE=1 (measurement): no source-check/format-repair rewrite of the answer (11-26 research: rewriting
           // without an external signal often turns right answers wrong; here the check's source is the cheap transcript).
-          const body = withoutScreenshotPreamble(answer.reply).trim();
+          const body = replyBody(answer);
           const draft = renderReply({ sendableDraft: answer.sendableDraft, activityDescription: answer.activityDescription });
           const sendLine = draft && replyFormatRequirements(request.text).sentences === 1 ? joinSentences(draft, record.language) : null;
-          const deliveredDraft = sendLine || draft;
-          const reply = process.env.SKIP_SCREENSHOT_REWRITE === "1" || answer.free ? [body, deliveredDraft].filter(Boolean).join("\n\n") : await prepareSourceReply(wantsDraftOnly(request.text) && draft ? "" : body, { sendableDraft: deliveredDraft, request: request.text, language: record.language,
+          const direct = process.env.SKIP_SCREENSHOT_REWRITE === "1" || answer.screenshotCoachAnswer;
+          const replyBodyText = !direct && wantsDraftOnly(request.text) && draft ? "" : body;
+          const draftInBody = replyIncludesDraft(replyBodyText, draft);
+          const deliveredDraft = draftInBody ? draft : sendLine || draft;
+          const appendedDraft = draftInBody || replyIncludesDraft(replyBodyText, deliveredDraft) ? "" : deliveredDraft;
+          const reply = direct ? [replyBodyText, appendedDraft].filter(Boolean).join("\n\n") : await prepareSourceReply(replyBodyText, { sendableDraft: appendedDraft, request: request.text, language: record.language,
             sources: [{ kind: "image_transcript", text: messages.map((message) => `${message.role} | ${message.sender} | ${message.at?.slice(0, 19).replace("T", " ") || "time not shown"}\n${message.text}`).join("\n\n") + sourceChronology(messages) }], context: { names }, mediator, check: false });
           // A limit on the draft must not erase the separate answer to the screenshot question.
-          text = (!body && sendLine) || finishReply(reply, { request: request.text, language: record.language, formatChecked: Boolean(answer.free || body && draft) });
-          if (deliveredDraft && (text === deliveredDraft || text.endsWith(`\n\n${deliveredDraft}`))) copyableReply = deliveredDraft;
+          text = (!body && sendLine) || finishReply(reply, { request: request.text, language: record.language, formatChecked: Boolean(answer.screenshotCoachAnswer || body && draft) });
+          screenshotCoachAnswer = answer.screenshotCoachAnswer === true;
+          if (replyIncludesDraft(text, deliveredDraft)) copyableReply = deliveredDraft;
         } catch (error) {
           screenshotOutcome = "error";
           text = isAiLimit(error) ? error.message : say(record.language, "截图已经读好了，但这次没能回答你的问题。你可以在这里再问一次，不用重新上传。", "I've read the screenshots, but couldn't answer your question this time. Ask again here; you don't need to upload them again.", "Ya leí las capturas, pero esta vez no pude responder tu pregunta. Vuelve a preguntar aquí; no hace falta subirlas de nuevo.");
         }
-        await appendAssistantMessage(record.ownerUserId, { sessionId: record.sessionId, language: record.language, text, copyableReply, replacesScreenshotReplyTo: record.screenshotMessageId, screenshotOutcome, card: { id: record.id, kind: "chat_import", version: record.version, title: record.title } });
+        await appendAssistantMessage(record.ownerUserId, { sessionId: record.sessionId, language: record.language, text, copyableReply, replacesScreenshotReplyTo: record.screenshotMessageId, screenshotOutcome, screenshotCoachAnswer, card: { id: record.id, kind: "chat_import", version: record.version, title: record.title } });
         answeredScreenshot = true;
         // No filing notes ("已为…建档", "已记进…档案") under an answer to someone who is upset (11-15: under a comfort answer
         // they read as paperwork). The person's file is still kept and shows in their people list.
@@ -555,7 +561,7 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
           .map(({ role, text, call, createdAt, ...message }, index) => ({
             role,
             text: call ? `[Voice call] ${call.rows.map((row) => `${row.role === "agent" ? "Ourever" : "User"}: ${row.text}`).join("\n")}`.slice(-3000)
-              : role === "assistant" ? visibleAssistantText({ ...message, role, text }, messages[index - 1]) : text,
+              : role === "assistant" && !message.screenshotCoachAnswer ? visibleAssistantText({ ...message, role, text }, messages[index - 1]) : text,
             createdAt,
           }))
           .filter((message) => message.text).slice(-20);
@@ -587,7 +593,7 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
     chatSignal()?.throwIfAborted();
     const coached = coach ? await coach : null;
     const coachedParts = typeof coached === "string" ? { reply: coached.trim(), sendableDraft: null, activityDescription: null } : coached;
-    const advice = renderReply(coachedParts).trim() ? { ...coachedParts, free: true } : result.advice;
+    const advice = renderReply(coachedParts).trim() ? { ...coachedParts, screenshotCoachAnswer: true } : result.advice;
     return createImport(user, { platform: "screenshots", conversations: [{ id: "0", title: other, participants: [...new Set(messages.map((message) => message.sender))], messages }] }, { sessionId, language, messageId, screenshotAdvice: advice ? { ...advice, language } : null });
   }
   router.importScreenshots = importScreenshots;

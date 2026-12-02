@@ -342,6 +342,44 @@ test("a turn that changes nothing is answered by the light coach, with history a
   assert.match(write.body.session.messages.at(-1).text, /reminder/i);
 });
 
+test("an inline text coach draft is stored once and stays copyable", async (t) => {
+  const f = await fixture(t, () => ({ reply: "Planner reply.", actions: [] }));
+  const draft = "Could we talk tomorrow?";
+  const reply = `Try this: “Could we talk\ntomorrow?”\n\nThat gives both of you time.`;
+  f.mediator.coachText = async () => ({ reply, sendableDraft: ` “ ${draft} ” ` });
+
+  const result = await f.turn("What should I say back?");
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const stored = await f.store.getRelationshipRecordForUser("privateAgentThreads", f.session.id, f.ids[0]);
+  for (const message of [stored.messages.at(-1), result.body.session.messages.at(-1)]) {
+    assert.equal(message.text, reply);
+    assert.equal(message.copyableReply, draft);
+  }
+});
+
+for (const allInline of [true, false]) {
+  test(`text coach choices display once when ${allInline ? "all" : "some"} are already inline`, async (t) => {
+    const f = await fixture(t, () => ({ reply: "Planner reply.", actions: [] }));
+    const options = [
+      { label: "Gentle", text: "I'd like to talk when we both feel ready." },
+      { label: "Direct", text: "Can we talk tonight?" },
+    ];
+    const reply = `Gentle: “${options[0].text}”${allInline ? `\n\nDirect: 「 ${options[1].text} 」` : ""}`;
+    f.mediator.coachText = async () => ({ reply, options });
+
+    const result = await f.turn("Give me two ways to respond.");
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const stored = await f.store.getRelationshipRecordForUser("privateAgentThreads", f.session.id, f.ids[0]);
+    const message = stored.messages.at(-1);
+    assert.equal(message.text, allInline ? reply : `${reply}\n\nDirect\n${options[1].text}`);
+    assert.deepEqual(message.replyOptions, { intro: reply, choices: options });
+    assert.deepEqual(result.body.session.messages.at(-1).replyOptions, {
+      intro: reply,
+      choices: [{ ...options[0], copyOnly: true }, allInline ? { ...options[1], copyOnly: true } : options[1]],
+    });
+  });
+}
+
 test("without the light coach (LIGHT_COACH=0) the planner's reply is used", async (t) => {
   const f = await fixture(t, () => ({ reply: "Planner reply.", actions: [] }));
   let coached = 0; f.mediator.coachText = async () => { coached++; return "Coach reply."; };

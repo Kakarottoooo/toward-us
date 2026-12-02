@@ -255,7 +255,16 @@ test("import answers are delivered as the planner wrote them, with the original 
   const uploaded = await f.upload(whatsapp, "chat.txt", f.people[0].id, f.session.id);
   const id = uploaded.body.import.id;
   await f.request(`/imports/${id}/people`, "POST", { me: "Alex", partner: "Blair" });
-  await f.ready(id);
+  const report = await f.ready(id);
+  assert.equal(report.status, "ready");
+  // The ready flag is saved before the background report posts to this session.
+  let reportPosted = false;
+  for (let index = 0; index < 100 && !reportPosted; index += 1) {
+    const thread = await f.store.getRelationshipRecordForUser("privateAgentThreads", f.session.id, f.people[0].id);
+    reportPosted = thread.messages.some((message) => message.text === report.analysis.message && message.cards?.some((card) => card.id === id));
+    if (!reportPosted) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(reportPosted, "the finished import report has reached the chat");
   const before = f.calls.sourceChecks.length;
   const response = await f.request(`/assistant/sessions/${f.session.id}/messages`, "POST", { text: "What happened?", itemId: randomUUID() });
   assert.equal(response.status, 200, JSON.stringify(response.body));
@@ -691,4 +700,34 @@ test("the light coach answers a screenshot question from the images in free text
   assert.equal(f.calls.screenshots[0].adviceFor, null, "the transcript read only transcribes");
   assert.equal(f.calls.rewrites.length, 0);
   assert.equal(f.calls.sourceChecks.length, 0);
+});
+
+for (const inlineDraft of [false, true]) test(`a long screenshot coach answer keeps its ${inlineDraft ? "inline" : "separate"} draft once and copyable`, async (t) => {
+  const f = await fixture(t, {
+    screenshots: [{ mine: false, name: "Blair", text: "Can we talk?", time: null }],
+    planner: () => ({ reply: "Reading.", actions: [action("chat_import", "create")] }),
+  });
+  const sendableDraft = "Can we check in tomorrow?";
+  const analysis = "I'll read the screenshots privately and answer here.\n\n" + "One detail to consider. ".repeat(100);
+  const reply = inlineDraft ? `${analysis}\n\n「 ${sendableDraft} 」\n\nThis is the final detail.` : `${analysis}This is the final detail.`;
+  const whole = inlineDraft ? reply : `${reply}\n\n${sendableDraft}`;
+  assert.ok(reply.length > 2000);
+  f.mediator.coachScreenshot = async () => ({ reply, sendableDraft, activityDescription: null, options: [] });
+  const userId = f.people[0].id;
+  const photo = createRelationshipRecord({ userId, visibility: "private", aiAccessScope: "private", fileId: randomUUID(), mime: "image/png" });
+  await f.store.createRelationshipRecord("photos", photo);
+  const path = `/assistant/sessions/${f.session.id}`;
+  const sent = await f.request(`${path}/messages`, "POST", { text: "What should I consider and how could I reply?", itemId: randomUUID(), photoIds: [photo.id] });
+  assert.equal(sent.status, 200);
+  let answer;
+  for (let index = 0; index < 100 && !answer; index += 1) {
+    const thread = await f.store.getRelationshipRecordForUser("privateAgentThreads", f.session.id, userId);
+    answer = thread.messages.find((message) => message.screenshotOutcome === "answered");
+    if (!answer) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(answer?.text, whole);
+  assert.equal(answer.copyableReply, sendableDraft);
+  const visible = (await f.request(path)).body.session.messages.find((message) => message.id === answer.id);
+  assert.equal(visible.text, whole);
+  assert.equal(visible.copyableReply, sendableDraft);
 });

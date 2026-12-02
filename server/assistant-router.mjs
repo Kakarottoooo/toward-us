@@ -4,7 +4,7 @@ import { withChatRequest, withChatSignal, chatSignal, regenerateChatReply } from
 import { screenshotPending, screenshotTurnMessages, visibleAssistantText } from "./screenshot-turn.mjs";
 import { screenText } from "./ai-screening.mjs";
 import { earlierSummaryForAI, keepMessages, summarizeEarlier } from "./thread-pages.mjs";
-import { finishReply, isPrivateBoundaryReply, renderReply, requiresReplyScopeCheck, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
+import { finishReply, isPrivateBoundaryReply, renderReply, replyIncludesDraft, requiresReplyScopeCheck, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
 import { prepareSourceReply } from "./source-reply.mjs";
 import { checkPlanConstraints } from "./plan-constraints.mjs";
 import { createWebTurn, pageUrls, webSourceText } from "./readonly-web.mjs";
@@ -47,13 +47,15 @@ function separateReplyOptions(value) {
   return choices;
 }
 function presentReply(reply, options, sources, keepReceipt = null) {
-  const optionText = options.map(({ label, text }) => label + "\n" + text).join("\n\n");
+  const intro = citedReply(reply).reply;
+  const cleanOptions = options.map(({ label, text }) => ({ label: citedReply(label).reply, text: citedReply(text).reply }));
+  const cardOptions = cleanOptions.map(({ text }) => !replyIncludesDraft(intro, text));
+  const optionText = options.filter((_, index) => cardOptions[index]).map(({ label, text }) => label + "\n" + text).join("\n\n");
   const cited = citedReply([keepReceipt?.text, reply, optionText].filter(Boolean).join("\n\n"), sources);
   if (keepReceipt) cited.sources = [keepReceipt.source, ...cited.sources].slice(0, 3);
-  const cleanOptions = options.map(({ label, text }) => ({ label: citedReply(label).reply, text: citedReply(text).reply }));
-  const cleanOptionText = cleanOptions.map(({ label, text }) => label + "\n" + text).join("\n\n");
-  if (cleanOptionText && cited.reply.endsWith(cleanOptionText)) {
-    cited.replyOptions = { intro: cited.reply.slice(0, -cleanOptionText.length).trim(), choices: cleanOptions };
+  const cleanOptionText = cleanOptions.filter((_, index) => cardOptions[index]).map(({ label, text }) => label + "\n" + text).join("\n\n");
+  if (cleanOptions.length && cited.reply.endsWith(cleanOptionText)) {
+    cited.replyOptions = { intro: cited.reply.slice(0, cited.reply.length - cleanOptionText.length).trim(), choices: cleanOptions };
   }
   return cited;
 }
@@ -107,8 +109,9 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     }
     return { id: session.id, language: session.language, timezone: session.timezone, version: session.version, ...(session.personId ? { personId: session.personId } : {}), earlierPages: session.earlier?.length || 0, messages: session.messages.map((message, index) => ({
       ...(message.sources?.length ? { sources: message.sources.filter((source) => source.channel === "import" || validSources.get(`${source.channel}:${source.conversationId}`)?.has(source.messageId)) } : {}),
-      ...(message.replyOptions ? { replyOptions: message.replyOptions } : {}),
-      id: message.id, role: message.role, text: visibleAssistantText(message, session.messages[index - 1]), ...(message.copyableReply ? { copyableReply: message.copyableReply } : {}), ...(screenshotPending(message) ? { screenshotPending: true } : {}), ...(message.screenshotOutcome === "stopped" ? { stopped: true } : {}), createdAt: message.createdAt, ...(message.itemId ? { itemId: message.itemId } : {}), ...(["noted", "together_ask"].includes(message.kind) ? { kind: message.kind, ...(message.personId ? { personId: message.personId } : {}) } : {}), ...(message.call ? { call: message.call } : {}), ...(message.dateCheck ? { dateCheck: { title: message.dateCheck.title, date: message.dateCheck.date } } : {}), ...(message.dateAnswer ? { dateAnswer: { rating: message.dateAnswer.rating, told: Boolean(message.dateAnswer.toldAt) } } : {}), ...(message.photoIds?.length ? { photoIds: message.photoIds } : {}),
+      ...(message.replyOptions ? { replyOptions: { ...message.replyOptions, choices: message.replyOptions.choices.map((choice) =>
+        replyIncludesDraft(message.replyOptions.intro, choice.text) ? { ...choice, copyOnly: true } : choice) } } : {}),
+      id: message.id, role: message.role, text: message.screenshotCoachAnswer ? message.text : visibleAssistantText(message, session.messages[index - 1]), ...(message.copyableReply ? { copyableReply: message.copyableReply } : {}), ...(screenshotPending(message) ? { screenshotPending: true } : {}), ...(message.screenshotOutcome === "stopped" ? { stopped: true } : {}), createdAt: message.createdAt, ...(message.itemId ? { itemId: message.itemId } : {}), ...(["noted", "together_ask"].includes(message.kind) ? { kind: message.kind, ...(message.personId ? { personId: message.personId } : {}) } : {}), ...(message.call ? { call: message.call } : {}), ...(message.dateCheck ? { dateCheck: { title: message.dateCheck.title, date: message.dateCheck.date } } : {}), ...(message.dateAnswer ? { dateAnswer: { rating: message.dateAnswer.rating, told: Boolean(message.dateAnswer.toldAt) } } : {}), ...(message.photoIds?.length ? { photoIds: message.photoIds } : {}),
       ...(message.cards ? { cards: message.cards.map((reference) => {
         if (reference.kind === "link") return { id: reference.id, kind: "link", version: 1, title: reference.title, url: reference.url, status: "active" };
         if (reference.kind === "chat_import") return { id: reference.id, kind: "chat_import", version: 1, title: reference.title, status: "active", url: `/?view=import&import=${encodeURIComponent(reference.id)}` };
@@ -261,7 +264,7 @@ export function createAssistantRouter({ store, mediator, reminderService, emit =
     await ensureMomentSpaces(store, userId);
     const userMessage = { id: randomUUID(), role: "user", text, itemId, ...(photoIds.length ? { photoIds } : {}), createdAt: new Date().toISOString() };
     const dialogue = session.messages.map((message, index) => message.role === "assistant"
-      ? { ...message, text: visibleAssistantText(message, session.messages[index - 1]) } : message)
+      && !message.screenshotCoachAnswer ? { ...message, text: visibleAssistantText(message, session.messages[index - 1]) } : message)
       .filter((message) => message.role !== "assistant" || message.text || message.call || message.cards?.length);
     const recent = dialogue.slice(-29);
     const localDay = conversationCalendar(session.timezone);
@@ -709,7 +712,9 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
       const coached = process.env.LIGHT_COACH !== "0" && quietOnly && !searches.length && !webTurn.results.length && !plan.unsupportedPremise
         ? await coachEarly : null;
       const coachOptions = separateReplyOptions(coached?.options);
-      const lightCoach = coachOptions.length ? coached.reply?.trim() || "" : renderReply(coached).trim();
+      const coachDraft = renderReply({ sendableDraft: coached?.sendableDraft, activityDescription: coached?.activityDescription });
+      const lightCoach = coachOptions.length || replyIncludesDraft(coached?.reply, coachDraft)
+        ? coached.reply?.trim() || "" : renderReply(coached).trim();
       const useCoach = Boolean(lightCoach || coachOptions.length);
       const options = useCoach ? coachOptions : planOptions;
       const audited = useCoach ? lightCoach : await prepareSourceReply(draftOnly && !options.length ? "" : plan.reply, { unsupportedPremise: plan.unsupportedPremise, sendableDraft: options.length ? null : plan.sendableDraft, activityDescription: plan.activityDescription,
@@ -736,7 +741,7 @@ ${openOn}` : text).digest("hex"), createdAt: new Date().toISOString(), sharedAt:
           const message = draft.messages.find(message => message.id === delivery.messageId);
           if (!message) return;
           message.text = cited.reply;
-          if (copyableReply && cited.reply.includes(copyableReply)) message.copyableReply = copyableReply;
+          if (replyIncludesDraft(cited.reply, copyableReply)) message.copyableReply = copyableReply;
           if (cited.replyOptions) message.replyOptions = cited.replyOptions;
           else delete message.replyOptions;
           if (cited.sources.length) message.sources = cited.sources;
@@ -929,7 +934,7 @@ ${draft.openOn}` : draft.text).digest("hex") !== digest) throw fail(409, say(ses
   });
   // Background work (a finished chat import) reports into the member's App conversation: the one it started from if it
   // still exists, else their latest, else a new one.
-  async function postNote(userId, { sessionId = null, language = "zh", text, card = null, cards = null, call = null, kind = null, personId = null, replacesScreenshotReplyTo = null, screenshotOutcome = "answered", copyableReply = null, mainConversation = false, deferNotification = false }) {
+  async function postNote(userId, { sessionId = null, language = "zh", text, card = null, cards = null, call = null, kind = null, personId = null, replacesScreenshotReplyTo = null, screenshotOutcome = "answered", copyableReply = null, screenshotCoachAnswer = false, mainConversation = false, deferNotification = false }) {
     let session = sessionId ? await owned(store, sessionId, userId).catch(() => null) : null;
     if (replacesScreenshotReplyTo && !session) return null;
     if (!session) session = (await store.listRelationshipRecordsForUser("privateAgentThreads", userId)).filter((record) => record.intentType === "assistant" && record.ownerUserId === userId && record.visibility === "private" && !record.archivedAt && record.status === "active" && !record.channel && (!mainConversation || !record.personId)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
@@ -940,19 +945,21 @@ ${draft.openOn}` : draft.text).digest("hex") !== digest) throw fail(409, say(ses
         const pending = turns.find((line) => line.role === "assistant" && (line.screenshotReplyTo === replacesScreenshotReplyTo || line.screenshotAnswerTo === replacesScreenshotReplyTo)) ||
           (card?.kind === "chat_import" && turns.find((line) => line.role === "assistant" && line.cards?.some((item) => item.kind === "chat_import" && item.id === card.id)));
         const additions = cards || (card ? [card] : []);
-        const draftText = copyableReply && clean(text, 2000).includes(copyableReply) ? copyableReply : null;
+        const savedText = clean(text, screenshotCoachAnswer ? Infinity : 2000);
+        const draftText = replyIncludesDraft(savedText, copyableReply) ? copyableReply : null;
         if (pending) {
           if (pending.screenshotOutcome === "stopped" || pending.screenshotOutcome === "answered" || pending.screenshotOutcome === "error" && screenshotOutcome === "error") return;
-          pending.text = [clean(text, 2000), pending.screenshotToolReceipt].filter(Boolean).join("\n");
+          pending.text = [savedText, pending.screenshotToolReceipt].filter(Boolean).join("\n");
           pending.cards = [...new Map([...(pending.cards || []), ...additions].map((item) => [item.id, item])).values()];
           delete pending.screenshotReplyTo;
           delete pending.screenshotStartedAt;
           pending.screenshotAnswerTo = replacesScreenshotReplyTo;
           pending.screenshotOutcome = screenshotOutcome;
+          if (screenshotCoachAnswer) pending.screenshotCoachAnswer = true;
           if (draftText) pending.copyableReply = draftText;
         } else {
           if (!turns.some((line) => line.role === "user" && line.id === replacesScreenshotReplyTo)) return;
-          keepMessages(draft, [...draft.messages, { id: randomUUID(), role: "assistant", text: clean(text, 2000), cards: additions, ...(draftText ? { copyableReply: draftText } : {}), screenshotAnswerTo: replacesScreenshotReplyTo, screenshotOutcome, createdAt: new Date().toISOString() }]);
+          keepMessages(draft, [...draft.messages, { id: randomUUID(), role: "assistant", text: savedText, cards: additions, ...(draftText ? { copyableReply: draftText } : {}), ...(screenshotCoachAnswer ? { screenshotCoachAnswer: true } : {}), screenshotAnswerTo: replacesScreenshotReplyTo, screenshotOutcome, createdAt: new Date().toISOString() }]);
         }
         draft.version += 1;
         return;
