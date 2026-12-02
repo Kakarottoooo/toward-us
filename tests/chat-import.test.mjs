@@ -662,8 +662,13 @@ test("a screenshot sent in a person's own conversation goes on that person, what
 test("the light coach answers a screenshot question from the images in free text, kept whole and never rewritten", async (t) => {
   const f = await fixture(t, {
     screenshots: [{ mine: false, name: "Blair", text: "I waited.", time: null }, { mine: true, name: null, text: "Sorry.", time: null }],
-    planner: () => ({ reply: "Reading.", actions: [action("chat_import", "create")] }),
+    planner: ({ attachedPhotos }) => attachedPhotos?.length
+      ? { reply: "Reading.", actions: [action("chat_import", "create")] }
+      : { reply: "I'll keep that in mind.", actions: [] },
   });
+  const earlier = "Blair asked me to text when I am running late.";
+  const seeded = await f.request(`/assistant/sessions/${f.session.id}/messages`, "POST", { text: earlier, itemId: randomUUID() });
+  assert.equal(seeded.status, 200);
   const coached = [];
   const whole = "You kept Blair waiting and only said sorry. Send: \"I'm sorry I kept you waiting. Next time I'll text before I'm late.\" It owns the wait and says what changes.";
   f.mediator.coachScreenshot = async (context) => { coached.push(context); return whole; };
@@ -679,6 +684,10 @@ test("the light coach answers a screenshot question from the images in free text
   assert.ok(session.messages.some((message) => message.text === whole), "a one-line request does not cut the coach's answer");
   assert.equal(coached[0].question, "Give me only one sentence to apologize.");
   assert.equal(coached[0].paths.length, 1, "the coach sees the screenshot itself");
+  assert.match(coached[0].today, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, "the coach sees today's local date and time");
+  assert.ok(Array.isArray(coached[0].history));
+  assert.ok(coached[0].history.some((message) => message.role === "user" && message.text === earlier), "the coach sees the earlier user message");
+  assert.ok(!coached[0].history.some((message) => message.text === coached[0].question), "the current question is supplied separately");
   assert.equal(f.calls.screenshots[0].adviceFor, null, "the transcript read only transcribes");
   assert.equal(f.calls.rewrites.length, 0);
   assert.equal(f.calls.sourceChecks.length, 0);
