@@ -199,11 +199,11 @@ test("the private Ourever assistant answers in the interface language the member
 test("private check-ins, memories and plan drafts use canonical records without granting AI or sharing", async (t) => {
   const f = await fixture(t, (context) => {
     const text = context.messages.at(-1).text;
-    const [kind, operation] = text.split(" "); const current = context.records.find((r) => r.kind === kind);
+    const [kind, operation] = text.startsWith("Record my check-in:") ? ["checkin", "create"] : text.split(" "); const current = context.records.find((r) => r.kind === kind);
     return { reply: "", actions: [action(kind, operation, { targetId: current?.id || null, expectedVersion: current?.version || null, fields: fields(kind === "plan" ? { title: "Walk together", text: "A quiet private plan", date: "2026-09-12" } : { text: operation === "update" ? "Actually I feel tired" : "Today felt easier", mood: kind === "checkin" ? "good" : null }) })] };
   });
   for (const kind of ["checkin", "memory", "plan"]) {
-    const result = await f.turn(`${kind} create`); assert.equal(result.status, 200, JSON.stringify(result.body));
+    const result = await f.turn(kind === "checkin" ? "Record my check-in: Today felt easier" : `${kind} create`); assert.equal(result.status, 200, JSON.stringify(result.body));
     const item = result.body.session.messages.at(-1).cards[0];
     assert.equal(item.kind, kind);
     if (kind === "plan") {
@@ -217,6 +217,53 @@ test("private check-ins, memories and plan drafts use canonical records without 
     assert.equal((await f.turn(`${kind} update`)).status, 200);
     assert.equal((await f.turn(`${kind} archive`)).status, 200);
   }
+});
+
+test("unsolicited check-ins are kept without a card below the coach or planner answer", async (t) => {
+  const f = await fixture(t, (context) => {
+    const current = context.records.find((record) => record.kind === "checkin");
+    return { reply: "You can leave it there for tonight.", actions: [action("checkin", current ? "update" : "create", {
+      targetId: current?.id || null, expectedVersion: current?.version || null,
+      fields: fields({ text: context.messages.at(-1).text, mood: "low" }),
+    })] };
+  });
+  f.mediator.coachText = async () => "That sounds like a rough moment.";
+  for (const message of ["I stood there with my keys feeling stupid.", "I went home and put on the kettle."]) {
+    const { status, body } = await f.turn(message);
+    assert.equal(status, 200, JSON.stringify(body));
+    const answer = body.session.messages.at(-1);
+    assert.match(answer.text, /^(That sounds like a rough moment\.|You can leave it there for tonight\.)$/);
+    assert.deepEqual(answer.cards, []);
+    const { checkins } = (await f.request("/checkins")).body;
+    assert.equal(checkins.length, 1);
+    assert.equal(checkins[0].text, message);
+    assert.equal(checkins[0].mood, "low");
+  }
+});
+
+test("an explicit check-in shows one short confirmation and keeps the original in the record", async (t) => {
+  const original = "帮我记一下：散步之后，我总算能慢慢想清楚今天发生了什么。";
+  const f = await fixture(t, (context) => context.messages.at(-1).text === original
+    ? { reply: "", actions: [action("checkin", "create", { fields: fields({ title: "散步后的心情", text: original, mood: "okay" }) })] }
+    : { reply: "", actions: [action("checkin", "query")] });
+  const result = await f.turn(original);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const { id, cards } = result.body.session.messages.at(-1);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].kind, "checkin");
+  assert.equal(cards[0].title, "散步后的心情");
+  assert.equal(cards[0].text, null);
+  assert.equal(cards[0].url, "/?view=checkins");
+  assert.equal(cards[0].undoable, true);
+  const reopened = await f.request(`/assistant/sessions/${f.session.id}`);
+  assert.deepEqual(reopened.body.session.messages.find((message) => message.id === id).cards, cards);
+  const { checkins } = (await f.request("/checkins")).body;
+  assert.equal(checkins[0].text, original);
+  const queried = await f.turn("Show my check-ins");
+  assert.equal(queried.body.session.messages.at(-1).cards[0].text, original);
+  const undone = await f.request(`/assistant/sessions/${f.session.id}/undo`, "POST", { cardId: cards[0].id, kind: "checkin" });
+  assert.equal(undone.status, 200, JSON.stringify(undone.body));
+  assert.equal(undone.body.session.messages.find((message) => message.id === id).cards[0].title, "Undone: 散步后的心情");
 });
 
 test("assistant sessions cannot be viewed, shared or mutated through another user or the legacy private-agent routes", async (t) => {
