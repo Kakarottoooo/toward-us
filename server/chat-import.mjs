@@ -1,7 +1,7 @@
 import { signInText } from "./request-language.mjs";
 import { eitherWord, nameOr } from "./display-name.mjs";
 import { chatSignal } from "./chat-response.mjs";
-import { withoutScreenshotPreamble, screenshotTurnMessages } from "./screenshot-turn.mjs";
+import { withoutScreenshotPreamble, screenshotTurnMessages, visibleAssistantText } from "./screenshot-turn.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mediaDirectory } from "./media-dir.mjs";
 import { finishReply, joinSentences, renderReply, replyFormatRequirements, wantsDraftOnly, wantsOneSentence } from "./reply-contract.mjs";
@@ -542,7 +542,28 @@ export function createChatImportRouter({ store, mediator, appendAssistantMessage
     // Coach mode (default since 11-27; COACH_SCREENSHOT=0 turns it off): the main model answers from the screenshots
     // themselves under the light coach brief, while the transcript for storage is read separately. Its answer is not rewritten.
     const coach = question && process.env.COACH_SCREENSHOT !== "0" && mediator.coachScreenshot
-      ? (async () => mediator.coachScreenshot({ paths: photos.map(photoFile), question, language, names: { me: user.name, partner: say(language, "TA", "Partner", "Pareja") }, known: (await knownAbout(user.id, null)).known }))().catch(() => null)
+      ? (async () => {
+        const [thread, { known }] = await Promise.all([
+          sessionId ? Promise.resolve().then(() => store.getRelationshipRecordForUser("privateAgentThreads", sessionId, user.id)).catch(() => null) : null,
+          knownAbout(user.id, null),
+        ]);
+        const ownThread = thread?.ownerUserId === user.id && thread.visibility === "private" ? thread : null;
+        const messages = ownThread?.messages || [];
+        // The screenshot turn is already saved when this background read starts.
+        const current = messages.findIndex((message) => message.id === messageId);
+        const history = (current < 0 ? messages : messages.slice(0, current))
+          .map(({ role, text, call, createdAt, ...message }, index) => ({
+            role,
+            text: call ? `[Voice call] ${call.rows.map((row) => `${row.role === "agent" ? "Ourever" : "User"}: ${row.text}`).join("\n")}`.slice(-3000)
+              : role === "assistant" ? visibleAssistantText({ ...message, role, text }, messages[index - 1]) : text,
+            createdAt,
+          }))
+          .filter((message) => message.text).slice(-20);
+        // Match the assistant router's localDateTime format, including midnight as 00:00.
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: ownThread?.timezone || "UTC", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
+        const today = `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+        return mediator.coachScreenshot({ paths: photos.map(photoFile), question, language, names: { me: user.name, partner: say(language, "TA", "Partner", "Pareja") }, known, today, history });
+      })().catch(() => null)
       : null;
     const read = async () => mediator.readScreenshots({ paths: photos.map(photoFile), schema: screenshotSchema, language, adviceFor: question && oneCall && !coach ? { question, names: { me: user.name, partner: say(language, "TA", "Partner", "Pareja") }, ...(await knownAbout(user.id, null)) } : null });
     const result = await read().catch((error) => {

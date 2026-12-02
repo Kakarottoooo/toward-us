@@ -17,7 +17,9 @@ import { installCallGuard } from "./call-guard.mjs";
 import { comparisonReady } from "./score.mjs";
 import { caseQuestion, corpusHash, frozenCase, frozenOpponent, installCaseClock, agreementProtocol } from "./replay.mjs";
 
-const { values: options } = parseArgs({ options: { "product-provider": { type: "string", default: "claude" }, "chatgpt-only": { type: "boolean", default: false }, dual: { type: "boolean", default: false }, "fresh-rivals": { type: "boolean", default: false }, "max-claude-turns": { type: "string", default: "119" }, "max-codex-calls": { type: "string", default: "40" }, "max-product-calls": { type: "string", default: "60" }, "product-budget-file": { type: "string" }, "product-only": { type: "boolean", default: false }, "cases-file": { type: "string" }, label: { type: "string", default: "baseline" }, only: { type: "string" }, concurrency: { type: "string", default: "2" }, compare: { type: "string" }, "reuse-opponents": { type: "string" }, economy: { type: "boolean", default: false }, readonly: { type: "boolean", default: false }, "readonly-port": { type: "string" }, round2: { type: "boolean", default: false }, "batch-review": { type: "boolean", default: false }, "budget-file": { type: "string" }, "readonly-baseline": { type: "string" }, "spent-calls": { type: "string", default: "0" } } });
+const { values: options } = parseArgs({ options: { "product-provider": { type: "string", default: "claude" }, "chatgpt-only": { type: "boolean", default: false }, dual: { type: "boolean", default: false }, "fresh-rivals": { type: "boolean", default: false }, now: { type: "string" }, "max-claude-turns": { type: "string", default: "119" }, "max-codex-calls": { type: "string", default: "40" }, "max-product-calls": { type: "string", default: "60" }, "product-budget-file": { type: "string" }, "product-only": { type: "boolean", default: false }, "cases-file": { type: "string" }, label: { type: "string", default: "baseline" }, only: { type: "string" }, concurrency: { type: "string", default: "2" }, compare: { type: "string" }, "reuse-opponents": { type: "string" }, economy: { type: "boolean", default: false }, readonly: { type: "boolean", default: false }, "readonly-port": { type: "string" }, round2: { type: "boolean", default: false }, "batch-review": { type: "boolean", default: false }, "budget-file": { type: "string" }, "readonly-baseline": { type: "string" }, "spent-calls": { type: "string", default: "0" } } });
+const pinnedNow = options.now === undefined ? undefined : Date.parse(options.now);
+if (pinnedNow !== undefined && !Number.isFinite(pinnedNow)) throw new Error("--now requires an ISO date and time");
 if (!/^[a-zA-Z0-9_-]+$/.test(options.label)) throw new Error("Use a simple label");
 if (!["claude", "codex"].includes(options["product-provider"])) throw Error("Unknown product provider");
 // ChatGPT-only (founder 11-26: "用 ChatGPT 的额度来跑"): Ourever on the ChatGPT subscription, compared with bare ChatGPT and
@@ -126,7 +128,7 @@ const opponentInstructions = (language) => {
 
 async function one(original) {
   const root = join(directory, original.id); await mkdir(root, { recursive: true });
-  const at = Date.now(), old = frozen.get(original.id), caseAt = old ? Date.parse(old.visible.now) : at;
+  const at = Date.now(), old = frozen.get(original.id), caseAt = old ? Date.parse(old.visible.now) : (pinnedNow ?? at);
   const fixtureOrigin = fixtureOriginFor(original);
   const attachmentCase = external ? gateAttachment(original) : original;
   const item = { ...attachmentCase, agreementFlow: original.agreementStage ?? (original.check?.kind === "agreement" ? "approve" : null),
@@ -134,7 +136,7 @@ async function one(original) {
   const picture = await renderAsset(item, root);
   const visible = { ...item.visible, ...(item.modality === "file" ? { file: item.assetText } : {}) };
   if (old && JSON.stringify(visible) !== JSON.stringify(Object.fromEntries(Object.entries(old.visible).filter(([key]) => key !== "publicPages")))) throw new Error(`Frozen visible material differs: ${item.id}`);
-  const clock = old ? { at: caseAt, startedAt: at } : null;
+  const clock = old || pinnedNow !== undefined ? { at: caseAt, startedAt: at } : null;
   // No hidden history, grading rubric, completion criterion or asset transcript is sent to competitors.
   await writeFile(join(root, "visible.json"), JSON.stringify(visible, null, 2));
   const result = { id: item.id, layer: item.layer, title: item.title, completion: item.completion, question: item.question, visible, rivals: {}, comparisons: {} };

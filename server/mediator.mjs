@@ -157,7 +157,7 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
         prompt: adviceFor ? `Transcribe these chat screenshots, then answer this private question from their actual contents: ${JSON.stringify(adviceFor)}` : "Transcribe these chat screenshots in order:" });
     },
     /** Coach mode reads the actual screenshots. The transcript for storage is made separately. */
-    async coachScreenshot({ paths, question, names, known = null, language = "zh" }) {
+    async coachScreenshot({ paths, question, names, known = null, today = null, history = [], language = "zh" }) {
       if (!client?.readImages) throw Object.assign(new Error("Reading screenshots is not available."), { statusCode: 503 });
       const light = process.env.LIGHT_COACH !== "0";
       const brief = light ? lightCoachInstructions(language, { screenshots: true }) : coachInstructions(language);
@@ -165,7 +165,7 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
         ? "\nWhen supplying sendableDraft, write it as exactly one natural sentence. Put any requested assessment separately in reply."
         : "";
       return client.readImages({ paths, model, schema: light ? replyPartsSchema : null, system: brief + draftLimit,
-        prompt: JSON.stringify({ question, names, ...(known ? { known } : {}) }) });
+        prompt: JSON.stringify({ question, names, ...(today ? { localDateTime: today } : {}), ...(known ? { known } : {}), history }) });
     },
     /** Light coach for a private turn that needs no action. Wording lives separately so the App can copy just the draft. */
     async coachText(context, language = "zh") {
