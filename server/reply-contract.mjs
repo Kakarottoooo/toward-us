@@ -87,7 +87,10 @@ export const replyOptionsSchema = {
 export function renderReply(reply) {
   if (typeof reply === "string") return reply;
   const body = String(reply?.reply || "").trim();
-  let draft = activityDraft(reply);
+  return [body, stripDraftQuotes(activityDraft(reply))].filter(Boolean).join("\n\n");
+}
+
+function stripDraftQuotes(draft) {
   // A structured field already identifies the draft. Strip only wrappers around
   // the entire field; quoted source words inside the message remain untouched.
   while (draft) {
@@ -95,7 +98,12 @@ export function renderReply(reply) {
     if (!whole) break;
     draft = whole.text.trim();
   }
-  return [body, draft].filter(Boolean).join("\n\n");
+  return draft;
+}
+
+export function replyIncludesDraft(reply, draft) {
+  const wording = stripDraftQuotes(draft?.trim())?.replace(/\s+/g, " ");
+  return Boolean(wording && reply?.replace(/\s+/g, " ").includes(wording));
 }
 
 export function activityDraft(reply) {
