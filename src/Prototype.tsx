@@ -61,13 +61,15 @@ import { disableNativePush, listenNativeInviteLinks, listenNativePushTaps, resto
 import { connectHomeWidget, disconnectHomeWidget } from "./features/widget/homeWidget";
 import { closeRelationshipEvents, relationshipEvents } from "./features/relationship/events";
 import { disableWebPush, registerAppWorker, restoreWebPush } from "./features/reminders/webPush";
-import { apiErrorText, brandLabel, currentLanguage, inInterfaceLanguage, initialLanguage, languageTag, languages, localized, pageTitle, type Language } from "./i18n";
+import { apiErrorText, brandLabel, currentLanguage, deviceLanguages, inInterfaceLanguage, initialLanguage, languageTag, languages, localized, pageTitle, storedLanguage, type Language } from "./i18n";
 import "./relationship.css";
 import "./controls.css";
 import "./ourever-plum.css";
 
 // Screens load on demand so opening Ourever only downloads and parses what the first screen needs. The boot sequence
 // fetches the landing screen while it waits for the server and shows it in one step; the rest arrive in the background.
+const HomeScreen = lazyScreen(() => import("./EntryWelcome").then((module) => module.HomeScreen));
+const LanguageSwitch = lazyScreen(() => import("./EntryWelcome").then((module) => module.LanguageSwitch));
 const DemoFlow = lazyScreen(() => import("./DemoFlow").then((module) => module.default));
 const ConversationHome = lazyScreen(() => import("./features/conversation/ConversationHome").then((module) => module.ConversationHome));
 const PersonalHome = lazyScreen(() => import("./features/private-agent/PersonalHome").then((module) => module.PersonalHome));
@@ -171,9 +173,21 @@ function FeedbackLink({ language }: { language: Language }) {
   return <a className="feedback-launch" href="/?view=feedback" aria-label={localized(language, "反馈", "Feedback", "Comentarios")}><ChatCircleText size={19} /></a>;
 }
 
+const LANGUAGE_OFFER_DISMISSED = "toward-us.language-offer-dismissed";
+
+function welcomeLanguageOffer(language: Language): Language | null {
+  if (storedLanguage()) return null;
+  try {
+    if (localStorage.getItem(LANGUAGE_OFFER_DISMISSED) === "1") return null;
+  } catch { /* The offer can still be used in this visit. */ }
+  const [first, ...others] = deviceLanguages();
+  return first === language ? others.find((item) => item !== null && item !== language) ?? null : null;
+}
+
 function AccountPrototype() {
   // A partner opening an invite link on a new device sees it in their phone's language, not the default Chinese.
   const [language, setLanguage] = useState<Language>(initialLanguage);
+  const [languageOffer, setLanguageOffer] = useState(() => welcomeLanguageOffer(language));
   // Until the server says who this is, show only the plain paper background (founder 11-08: opening Ourever flashed the
   // signed-out landing page, then an empty chat, before the real conversation).
   const [screen, setScreen] = useState<Screen>("booting");
@@ -209,7 +223,7 @@ function AccountPrototype() {
     if (picker) picker.setAttribute("aria-label", localized(language, `预览设备：${picker.innerText.trim()}`, `Preview device: ${picker.innerText.trim()}`, `Dispositivo de vista previa: ${picker.innerText.trim()}`));
     document.querySelector(".status-bar")?.setAttribute("aria-label", localized(language, "设备状态栏", "Device status bar", "Barra de estado del dispositivo"));
   }, [language, screen]);
-  useEffect(() => { try { localStorage.setItem("toward-us.language", language); } catch { /* keep the selection for this visit */ } document.documentElement.lang = languageTag(language); document.title = pageTitle(language); }, [language]);
+  useEffect(() => { document.documentElement.lang = languageTag(language); document.title = pageTitle(language); }, [language]);
   useEffect(() => {
     const returning = restoreSignInNavigation();
     const oauth = returning || signInReturn ? import("./operationDiagnostics").then(m => m.resumeOAuth()).catch(() => null) : null;
@@ -225,6 +239,7 @@ function AccountPrototype() {
       history.replaceState(history.state, "", url);
     }
     const providersAsked = welcomeProvidersReady();
+    if (!signedInHere()) void HomeScreen.preload();
     api<{ user: User | null; pairing: Pairing | null }>("/api/auth/me", { signal: AbortSignal.timeout(12000) }).then(async (state) => {
       setUser(state.user); setPairing(state.pairing);
       // Signed in here last time and nobody signed out here: the session was ended elsewhere (QA round 7).
@@ -243,8 +258,15 @@ function AccountPrototype() {
       // A reload keeps the page its history entry names (a page opened from the app has its own entry), not the chat.
       const kept = (history.state as { ourever?: Screen } | null)?.ourever;
       const first: Screen = state.user ? kept && ["privacy", "feedback", "people", "space", "import", "capabilities", "personal"].includes(kept) && (state.user.aiConsentAt || kept === "privacy") ? kept : accountLanding(state.user, state.pairing) : signInReturn || revoked ? "auth" : hasInvite() ? "invite" : referralCode() || ["referrals", "feedback"].includes(new URLSearchParams(location.search).get("view") || "") ? "auth" : "home";
-      if (first === "home") await Promise.race([Promise.all([providersAsked, welcomeArtReady()]), new Promise((done) => setTimeout(done, 3000))]);
-      else await Promise.all([preloadScreen(first), resetToken ? PasswordResetForm.preload() : null]);
+      if (first === "home") await Promise.all([
+        HomeScreen.preload(),
+        Promise.race([Promise.all([providersAsked, welcomeArtReady()]), new Promise((done) => setTimeout(done, 3000))]),
+      ]);
+      else await Promise.all([
+        preloadScreen(first),
+        resetToken ? PasswordResetForm.preload() : null,
+        first === "auth" || first === "invite" ? LanguageSwitch.preload() : null,
+      ]);
       // An invitation-code sign-up shows its referral card on the sign-in screen from the first frame.
       if (referralCode()) await SignupReferral.preload();
       setScreen(first);
@@ -338,7 +360,15 @@ function AccountPrototype() {
     setAuthMode(mode);
     setScreen("auth");
   };
-  const selectLanguage = (value: Language) => setLanguage(value);
+  const selectLanguage = (value: Language) => {
+    try { localStorage.setItem("toward-us.language", value); } catch { /* Keep the selection for this visit. */ }
+    setLanguage(value);
+    setLanguageOffer(null);
+  };
+  const dismissLanguageOffer = () => {
+    try { localStorage.setItem(LANGUAGE_OFFER_DISMISSED, "1"); } catch { /* Dismiss for this visit. */ }
+    setLanguageOffer(null);
+  };
   const acceptAuth = async (state: { user: User; pairing: Pairing | null }) => {
     if (referralCode()) clearReferral();
     const next = new URLSearchParams(location.search).get("next");
@@ -515,12 +545,12 @@ function AccountPrototype() {
     if (screen === "people" && user) return <PeoplePage key={location.search} language={language} initialPerson={new URLSearchParams(location.search).get("person") || ""} archived={new URLSearchParams(location.search).get("archived") === "1"} backLabel={new URLSearchParams(location.search).get("archived") === "1" ? settingsLabel(language) : undefined} onBack={new URLSearchParams(location.search).get("archived") === "1" ? () => goBack(() => { setUrl(location.pathname); setScreen("privacy"); }) : backToConversation} onAsk={askPinky} onChat={(personId) => { keyboard.hide(); setUrl(`/?channel=me&person=${encodeURIComponent(personId)}`); setScreen("conversation"); }} onInvite={() => { if (pairing?.status === "active") { setUrl("/?channel=us"); setScreen("conversation"); } else setScreen("pairing"); }} />;
     if (screen === "space" && user) return <SpacePage key={location.search} id={new URLSearchParams(location.search).get("space") || ""} language={language} onBack={backToConversation} onAsk={askPinky} />;
     if (screen === "booting") return <BootSplash language={language} testId="booting" />;
-    if (screen === "recovery") return <MobileScroll className="paper-screen recovery-screen plum-auth"><header className="editorial-top"><button onClick={() => goBack(() => setScreen("auth"))} aria-label={t.back}><ArrowLeft size={22} /></button><LanguageSwitch language={language} onLanguage={selectLanguage} compact /></header><main className="recovery-content"><AccountRecovery language={language} onBack={() => goBack(() => setScreen("auth"))} onRecovered={() => { setNotice(localized(language, "密码已更新，请重新登录并生成新的恢复码。", "Password updated. Sign in and generate a new recovery code.", "Contraseña actualizada. Inicia sesión y genera un nuevo código de recuperación.")); setScreen("auth"); }} /></main></MobileScroll>;
+    if (screen === "recovery") return <MobileScroll className="paper-screen recovery-screen plum-auth"><header className="editorial-top"><button onClick={() => goBack(() => setScreen("auth"))} aria-label={t.back}><ArrowLeft size={22} /></button><LanguageSwitch language={language} onLanguage={selectLanguage} /></header><main className="recovery-content"><AccountRecovery language={language} onBack={() => goBack(() => setScreen("auth"))} onRecovered={() => { setNotice(localized(language, "密码已更新，请重新登录并生成新的恢复码。", "Password updated. Sign in and generate a new recovery code.", "Contraseña actualizada. Inicia sesión y genera un nuevo código de recuperación.")); setScreen("auth"); }} /></main></MobileScroll>;
     if (screen === "personal" && user) return <PersonalHome user={user} relationshipId={pairing?.status === "active" ? pairing.id : null} language={language} aiOff={aiOff} onShared={() => setScreen("dashboard")} onBack={backToConversation} onAsk={askPinky} />;
     if (screen === "capabilities" && user) return <CapabilitiesPage language={language} paired={pairing?.status === "active"} onBack={backToConversation} onAsk={askPinky} onOpen={(url) => { setUrl(url); setScreen(screenFor(url)); }} onProfile={() => { setSettingsPage("profile"); setScreen("privacy"); }} />;
     if (screen === "privacy" && user) return <SettingsPage onName={(name, addedPassword) => setUser({ ...user, name, passwordless: addedPassword ? false : user.passwordless })} key={settingsPage || "main"} onFeedback={() => openFeedback("settings")} initialPage={settingsPage} onAsk={(text) => askPinky(text, "me")} onEarlierPeople={() => { setUrl("/?view=people&archived=1"); setScreen("people"); }} user={user}relationshipId={pairing?.status === "active" ? pairing.id : null} partnerName={pairing?.status === "active" ? pairing.members.find((member) => member.id !== user.id)?.name || null : null} language={language} onLanguage={selectLanguage} onBack={backToConversation} onLogout={logout} onLeft={reloadIdentity} onDeleted={async () => { try { await (await import("./features/feedback/feedbackQueue")).clearFeedbackForDeletedAccount(user.id); } finally { forgetViews(); signedInHere(false); await reloadIdentity(); setNotice(localized(language, "你的账号已删除。", "Your account was deleted.", "Tu cuenta se eliminó.")); setScreen("auth"); } }} onAiConsent={(at) => { rememberAiDeclined(user.id, !at); setUser({ ...user, aiConsentAt: at }); if (at && aiReturn.current !== null) { const say = aiReturn.current; aiReturn.current = null; aiAsk.current = ""; setAiOffReason(""); returnTo.current = say; goBack(() => { returnTo.current = ""; setUrl(say || location.pathname); setScreen("conversation"); }); } }} />;
     if (screen === "invite") return <PartnerJoin Frame={InviteFrame} labels={t} language={language} onLanguage={selectLanguage} onAuth={(mode) => { rememberInvite(); openAuth(mode); }} />;
-    if (screen === "home") return <HomeScreen language={language} onLanguage={selectLanguage} onProvider={(provider) => user ? setScreen(landing(pairing)) : openAuth("register", provider)} onEmail={() => user ? setScreen(landing(pairing)) : openAuth("register")} onSignIn={() => user ? setScreen(landing(pairing)) : openAuth("login")} t={t} />;
+    if (screen === "home") return <HomeScreen language={language} onLanguage={selectLanguage} languageOffer={user ? null : languageOffer} onDismissLanguageOffer={dismissLanguageOffer} onProvider={(provider) => user ? setScreen(landing(pairing)) : openAuth("register", provider)} onEmail={() => user ? setScreen(landing(pairing)) : openAuth("register")} onSignIn={() => user ? setScreen(landing(pairing)) : openAuth("login")} initialProvidersReady={welcomeProvidersKnown} checkProviders={welcomeProvidersReady} googleMark={<GoogleMark />} />;
     if (screen === "auth") return <AuthScreen key={autoProvider || "form"} autoProvider={autoProvider} onAutoCancel={() => { setAutoProvider(null); setScreen(hasInvite() ? "invite" : "home"); }} initialError={signInReturn} mode={authMode} onModeChange={setAuthMode} language={language} onLanguage={selectLanguage} onBack={() => goBack(() => setScreen(hasInvite() ? "invite" : "home"))} onAuth={acceptAuth} onRecover={() => setScreen("recovery")} notice={notice} setNotice={setNotice} busy={busy} setBusy={setBusy} t={t} />;
     if (screen === "pairing" && user) return <PartnerJoin Frame={InviteFrame} labels={t} language={language} onLanguage={selectLanguage} account={{ pairing, onJoined: (next) => {
       forgetInvite(); setUrl("/?channel=us"); setPairing(next); setScreen("conversation");
@@ -547,39 +577,6 @@ const historyDepth = (state: unknown) => Number((state as { depth?: number } | n
 
 function BootSplash({ language = initialLanguage(), testId }: { language?: Language; testId?: string }) {
   return <div className="loading-screen boot-splash" aria-busy="true" data-testid={testId} role="status"><span className="visually-hidden">{localized(language, "正在打开 Ourever…", "Opening Ourever…", "Abriendo Ourever…")}</span></div>;
-}
-
-function HomeScreen({ language, onLanguage, onProvider, onEmail, onSignIn, t }: { language: Language; onLanguage: (language: Language) => void; onProvider: (provider: SignInProvider) => void; onEmail: () => void; onSignIn: () => void; t: typeof copy.zh }) {
-  // Like Mengmoon: the welcome screen is the sign-in screen. Apple and Google show once the server confirms they work;
-  // that answer is normally already in before this screen opens.
-  const [providersReady, setProvidersReady] = useState(welcomeProvidersKnown);
-  useEffect(() => {
-    let open = true;
-    if (!welcomeProvidersKnown) void welcomeProvidersReady().then((ready) => { if (open) setProvidersReady(ready); });
-    return () => { open = false; };
-  }, []);
-  return <div className="home-screen" data-testid="home-screen">
-    <div className="mobile-home-composition plum-welcome">
-      {/* Wordmark, support line, the "how it works" strip and the soft glows show only on a computer screen (ourever-plum.css). */}
-      <p className="welcome-wordmark" aria-hidden="true"><img src="/assets/brand/ourever-mascot.webp" width={36} height={36} alt="" draggable={false} />Ourever</p>
-      <LanguageSwitch language={language} onLanguage={onLanguage} />
-      <img className="welcome-squirrel" src="/assets/brand/ourever-mascot.webp" width={384} height={384} alt="" draggable={false} />
-      <h1>{language === "en" ? <>Not sure how to<br />reply to them?<br />Ask Ourever first.</>
-        : language === "es" ? <>¿No sabes qué responderle?<br className="wide-break" /> Pregúntale a Ourever.</>
-        : <>不知道怎么回 TA，<br className="wide-break" />先问问 Ourever。</>}</h1>
-      <p className="welcome-support">{localized(language, "把 TA 的话或聊天截图发给 Ourever，它帮你看懂 TA 的意思，写一句你可以直接发的回复。一个人就能用；想两个人一起用时，再邀请 TA。", "Send Ourever what they said, or a screenshot of the chat. It helps you read what they mean and writes a reply you can send as is. It works on your own; invite your partner when you want to use it together.", "Envía a Ourever lo que te dijo, o una captura del chat. Te ayuda a entender lo que quiere decir y escribe una respuesta que puedes enviar tal cual. Funciona a solas; invita a tu pareja cuando quieran usarlo juntos.")}</p>
-      <div className="welcome-entry-actions">
-        {providersReady && <>
-          <button type="button" className="entry-method entry-apple" data-testid="welcome-apple" onClick={() => onProvider("apple")}><AppleLogo weight="fill" />{localized(language, "使用 Apple 继续", "Continue with Apple", "Continuar con Apple")}</button>
-          <button type="button" className="entry-method entry-google" data-testid="welcome-google" onClick={() => onProvider("google")}><GoogleMark />{localized(language, "使用 Google 继续", "Continue with Google", "Continuar con Google")}</button>
-        </>}
-        <button type="button" className="entry-method entry-email" data-testid="start-button" onClick={onEmail}><EnvelopeSimple weight="bold" />{localized(language, "使用邮箱继续", "Continue with email", "Continuar con correo")}</button>
-        <p className="entry-consent">{localized(language, "继续即表示你已满 18 岁，并同意", "By continuing, you confirm you are 18 or older and agree to the", "Al continuar, confirmas que tienes 18 años o más y aceptas la")} <LegalLinks language={language} />{localized(language, "。", ".", ".")}</p>
-        <button type="button" className="welcome-sign-in" onClick={onSignIn}>{localized(language, "已有邮箱账号？登录", "Have an email account? Sign in", "¿Ya tienes cuenta con correo? Inicia sesión")}</button>
-      </div>
-      <p className="welcome-points" aria-hidden="true"><span>{localized(language, "看懂 TA 的话", "Read what they mean", "Entender lo que quiere decir")}</span><i /><span>{localized(language, "写一句能发的回复", "Get a reply you can send", "Una respuesta lista para enviar")}</span><i /><span>{localized(language, "两个人说好就算数", "It counts once you both agree", "Cuenta cuando los dos aceptan")}</span></p>
-    </div>
-  </div>;
 }
 
 function AuthScreen({ autoProvider, onAutoCancel, initialError, mode, onModeChange, language, onLanguage, onBack, onAuth, onRecover, notice, setNotice, busy, setBusy, t }: {
@@ -730,7 +727,7 @@ function AuthScreen({ autoProvider, onAutoCancel, initialError, mode, onModeChan
     } finally { finish(); }
   };
   return <MobileScroll className="paper-screen auth-screen plum-auth" data-testid="auth-screen">
-    <header className="editorial-top"><button disabled={busy} onClick={onBack} aria-label={t.back}><ArrowLeft size={22} /></button><LanguageSwitch language={language} onLanguage={onLanguage} compact /></header>
+    <header className="editorial-top"><button disabled={busy} onClick={onBack} aria-label={t.back}><ArrowLeft size={22} /></button><LanguageSwitch language={language} onLanguage={onLanguage} /></header>
     <div className="auth-art red-column" aria-hidden="true" />
     <main className="auth-content">{mode === "login" && <div className="auth-brand"><img src="/assets/brand/ourever-mascot.webp" alt="" />Ourever</div>}<div className="vertical-title"><h1>{mode === "login" ? t.welcome : t.register}</h1><PauseMark /></div><Wordmark language={language} />
       {mode === "register" && (ref ? <SignupReferral code={ref} language={language} remove={removeRef} /> : <p className="auth-hint">{hasInvite() ? localized(language, "创建账号后就能加入伴侣的共同空间，你的私人对话只有你自己能看到。", "Create your account to join your partner. Your private chats stay yours alone.", "Crea tu cuenta para unirte a tu pareja. Tus chats privados siguen siendo solo tuyos.") : t.registerHint}</p>)}
@@ -818,7 +815,7 @@ export function InviteFrame({ language, onLanguage, title, children, signedOut }
   // with the squirrel (founder 11-26), so joining is one continuous look from the link to Us.
   return <MobileScroll className="paper-screen pairing-screen invite-landing plum-invite" data-testid={signedOut ? "invite-landing" : "pairing-screen"}>
     <main className="plum-invite-content">
-      <LanguageSwitch language={language} onLanguage={onLanguage} />
+      {signedOut ? <LanguageSwitch language={language} onLanguage={onLanguage} /> : <LanguageCodes language={language} onLanguage={onLanguage} />}
       <img className="welcome-squirrel" src="/assets/brand/ourever-mascot.webp" width={384} height={384} alt="" draggable={false} />
       <p className="plum-invite-brand">Ourever</p>
       <h1 data-testid="invite-landing-title">{title}</h1>
@@ -828,8 +825,9 @@ export function InviteFrame({ language, onLanguage, title, children, signedOut }
 }
 
 
-function DesktopBrandHeader({ language, onLanguage, onLogin }: { language: Language; onLanguage: (language: Language) => void; onLogin: () => void }) { return <header className="desktop-brand-header"><Wordmark language={language} /><nav aria-label={localized(language, "主导航", "Main navigation", "Navegación principal")}><a href="#how-it-works">{localized(language, "如何工作", "How it works", "Cómo funciona")}</a><button onClick={() => location.assign("/demo")}>{localized(language, "两人快速体验", "Try it together", "Probar juntos")}</button></nav><div className="desktop-header-actions"><LanguageSwitch language={language} onLanguage={onLanguage} compact /><button className="desktop-login" onClick={onLogin}>{localized(language, "登录", "Sign in", "Iniciar sesión")}<ArrowRight size={17} /></button></div></header>; }
-function LanguageSwitch({ language, onLanguage, compact = false }: { language: Language; onLanguage: (language: Language) => void; compact?: boolean }) { return <div className={`language-switch ${compact ? "compact" : ""}`} role="group" aria-label={localized(language, "选择界面语言", "Choose display language", "Elegir idioma de la interfaz")}>{languages.map((item, index) => <span key={item}>{index > 0 && <i>/</i>}<button type="button" className={language === item ? "active" : ""} onClick={() => onLanguage(item)} aria-pressed={language === item}>{item.toUpperCase()}</button></span>)}</div>; }
+function DesktopBrandHeader({ language, onLanguage, onLogin }: { language: Language; onLanguage: (language: Language) => void; onLogin: () => void }) { return <header className="desktop-brand-header"><Wordmark language={language} /><nav aria-label={localized(language, "主导航", "Main navigation", "Navegación principal")}><a href="#how-it-works">{localized(language, "如何工作", "How it works", "Cómo funciona")}</a><button onClick={() => location.assign("/demo")}>{localized(language, "两人快速体验", "Try it together", "Probar juntos")}</button></nav><div className="desktop-header-actions"><LanguageCodes language={language} onLanguage={onLanguage} compact /><button className="desktop-login" onClick={onLogin}>{localized(language, "登录", "Sign in", "Iniciar sesión")}<ArrowRight size={17} /></button></div></header>; }
+function LanguageCodes({ language, onLanguage, compact = false }: { language: Language; onLanguage: (language: Language) => void; compact?: boolean }) { return <div className={`language-switch ${compact ? "compact" : ""}`} role="group" aria-label={localized(language, "选择界面语言", "Choose display language", "Elegir idioma de la interfaz")}>{languages.map((item, index) => <span key={item}>{index > 0 && <i>/</i>}<button type="button" className={language === item ? "active" : ""} onClick={() => onLanguage(item)} aria-pressed={language === item}>{item.toUpperCase()}</button></span>)}</div>; }
+
 function Wordmark({ language }: { language: Language }) { return <div className="home-wordmark" aria-label={brandLabel(language)}><strong>Ourever</strong>{language === "zh" && <span>两个人的关系助手</span>}</div>; }
 function PauseMark() { return <div className="pause-mark" aria-hidden="true"><i /><i /><i /></div>; }
 // After sign-in the App opens on the conversation; invite links and deep links into a feature page keep their target.

@@ -36,6 +36,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--jian-blue); outline
 .settings-segmented { display: inline-flex; padding: 2px; border-radius: 9px; background: rgba(37,37,37,.08); }
 .settings-segmented button { min-width: 44px; min-height: 44px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; color: #5f5952; font-size: 14px; font-weight: 600; cursor: pointer; }
 .settings-segmented button.active { background: #fffdf8; color: var(--jian-ink); box-shadow: 0 1px 3px rgba(37,37,37,.14); }
+@media (max-width: 399px) {
+  .settings-row:has(> .settings-segmented) { display: grid; grid-template-columns: 30px minmax(0, 1fr); row-gap: 6px; }
+  .settings-row > .settings-segmented { grid-column: 2; justify-self: start; }
+}
 
 .settings-text-row { flex-direction: column; align-items: flex-start; gap: 3px; padding: 13px 16px; cursor: default; }
 .settings-text-row strong { font-size: 16px; font-weight: 600; }

@@ -29,7 +29,8 @@ html.plum-entry {
     gap: clamp(10px, 2vh, 22px); padding: max(22px, env(safe-area-inset-top)) clamp(20px, 5vw, 32px) max(20px, env(safe-area-inset-bottom));
   }
   .mobile-home-composition.plum-welcome::before { content: none; }
-  .home-screen .plum-welcome .language-switch button { min-width: clamp(48px, 16vw, 84px); }
+  /* Keep the headline in place when the one-time offer is dismissed. */
+  .welcome-language { display: grid; grid-template-rows: auto 44px; justify-items: center; gap: 2px; align-self: center; flex: none; }
   .plum-welcome .welcome-squirrel {
     align-self: center; width: min(56vw, 26dvh, 250px); height: auto; aspect-ratio: 1; object-fit: contain;
     /* A radial glow painted behind the image: the stacked drop-shadow filter was clipped to a hard square edge on iOS. */
@@ -44,19 +45,7 @@ html.plum-entry {
     font: 700 21px/1.25 var(--jian-sans); box-shadow: none; cursor: pointer;
   }
   .plum-welcome .welcome-sign-in { min-height: 44px; border: 0; background: transparent; color: var(--cream); font: 650 18px/1.35 var(--jian-sans); cursor: pointer; }
-  :is(.plum-auth, .plum-welcome) .language-switch {
-    position: static; display: inline-flex; align-self: center; justify-self: center; margin: 0 auto;
-    /* Never shrinks: on a short screen (iPhone SE in Safari) the column squeezed it to a 2px line with the buttons clipped. */
-    flex: none;
-    gap: 0; border: 1px solid #c7a782; border-radius: 999px; overflow: hidden; color: var(--apricot); background: #300e29;
-  }
-  :is(.plum-auth, .plum-welcome) .language-switch > span { display: block; }
-  :is(.plum-auth, .plum-welcome) .language-switch i { display: none; }
-  :is(.plum-auth, .plum-welcome) .language-switch button {
-    display: block; padding: 0 12px; min-width: clamp(48px, 16vw, 84px); height: 44px;
-    border: 0; border-radius: 999px; color: inherit; font: 650 16px/1 var(--jian-sans); letter-spacing: 0;
-  }
-  :is(.plum-auth, .plum-welcome) .language-switch button.active { color: #311527; background: var(--apricot); }
+  .plum-auth .entry-language { justify-self: center; }
   .paper-screen.plum-auth { background: var(--plum); color: var(--cream); color-scheme: dark; }
   .plum-auth .auth-art, .plum-auth::after, .plum-auth .pause-mark, .plum-auth .home-wordmark { display: none; }
   .plum-auth .editorial-top {
@@ -94,6 +83,35 @@ html.plum-entry {
   .home-screen .mobile-home-composition.plum-welcome { position: absolute; inset: 0; align-items: center; }
   .plum-welcome h1, .welcome-entry-actions { width: min(100%, 520px); }
 }
+
+.entry-language { position: relative; z-index: 2; flex: none; }
+.entry-language-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex: none;
+  min-width: 44px; min-height: 44px; padding: 0 14px; border: 1px solid #c7a782; border-radius: 999px;
+  color: #ffdaa0; background: #300e29; font: 650 16px/1.2 var(--jian-sans); cursor: pointer;
+}
+.entry-language-button:is(:hover, [aria-expanded="true"]) { background: #57344e; }
+.entry-language-button:focus-visible, .welcome-language-offer button:focus-visible { outline: 2px solid #ffdaa0; outline-offset: -3px; }
+.entry-language-menu {
+  position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  min-width: 156px; padding: 4px; border: 1px solid #c7a782; border-radius: 14px;
+  color: #fff3de; background: #412039; font: 600 16px/1.2 var(--jian-sans); box-shadow: 0 8px 24px #19091380;
+}
+.entry-language-menu button {
+  width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 0 12px; border: 0; border-radius: 9px; color: inherit; background: transparent; font: inherit; cursor: pointer;
+}
+.entry-language-menu button:is(:hover, :focus) { background: #634058; }
+.entry-language-menu [aria-checked="true"] { color: #ffdaa0; }
+.welcome-language-offer { display: flex; align-items: center; gap: 6px; color: #e4cbd9; }
+.welcome-language-offer button {
+  display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0;
+  border: 1px solid #98718a; border-radius: 999px; color: inherit; background: #ffffff0a;
+  font: 600 15px/1.2 var(--jian-sans); cursor: pointer;
+}
+.welcome-language-offer button:is(:hover, :active) { background: #57344e; }
+.welcome-language-offer .language-offer-action { padding-inline: 14px; white-space: nowrap; }
+.language-offer-dismiss { width: 44px; height: 44px; }
 
 /* Fill the whole window, including the safe areas the native shell insets, with plum while an entry screen is shown. */
 html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite),
@@ -198,8 +216,7 @@ html.plum-entry .plum-auth.recovery-screen {
     color: var(--cream); font: 700 22px/1 var(--jian-sans); letter-spacing: -.01em;
   }
   .plum-welcome .welcome-wordmark img { width: 36px; height: 36px; }
-  html.plum-entry .plum-welcome .language-switch { grid-area: 1 / 2; justify-self: end; align-self: center; margin: 0 60px 0 0; }
-  html.plum-entry .home-screen .plum-welcome .language-switch button { min-width: 60px; height: 40px; font-size: 15px; }
+  html.plum-entry .plum-welcome .welcome-language { grid-area: 1 / 2; justify-self: end; align-self: start; margin-right: 60px; }
   html.plum-entry .plum-welcome .welcome-squirrel {
     grid-area: 2 / 1 / 7 / 2; justify-self: center; align-self: center;
     width: min(30vw, 50vh, 420px); padding: clamp(28px, 4vw, 56px);
@@ -254,6 +271,7 @@ html.plum-entry .plum-auth.recovery-screen {
   display: inline-flex; flex: none; margin: 0 0 clamp(8px, 3vh, 28px); border: 1px solid #c7a782; border-radius: 999px; overflow: hidden;
   color: var(--apricot); background: var(--plum);
 }
+.plum-invite .entry-language { margin-bottom: clamp(8px, 3vh, 28px); }
 .plum-invite .language-switch > span { display: block; }
 .plum-invite .language-switch i { display: none; }
 .paper-screen.plum-invite .plum-invite-content .language-switch button {

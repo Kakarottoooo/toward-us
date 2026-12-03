@@ -37,7 +37,8 @@ test("a couple goes from invite to a shared conversation and character", async (
   // 2. B opens the invite link: a page that names A and says what Pinky is for them, in B's chosen language; then sign-up.
   await pageB.goto(`/?invite=${code}`);
   const landing = pageB.getByTestId("invite-landing");
-  await landing.getByRole("button", { name: "EN", exact: true }).first().click();
+  await landing.locator('button[aria-haspopup="menu"]').click();
+  await pageB.getByRole("menuitemradio", { name: "English" }).click();
   await expect(pageB.getByTestId("invite-landing-title")).toHaveText(`${accountA.name} invited you to Pinky`);
   await expect(landing.locator(".invite-landing-points")).not.toContainText(CJK);
   await expectLanguagesReachable(pageB);
@@ -134,12 +135,14 @@ async function expectMascotShown(page: Page) {
   await expect(image).toBeVisible();
   await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.complete && element.naturalWidth > 0)).toBe(true);
 }
-/** Every language button on the screen sits inside the phone width, so ES stays tappable. */
+/** Every language option in the invite picker stays within the phone width. */
 async function expectLanguagesReachable(page: Page) {
-  for (const name of ["ZH", "EN", "ES"]) {
-    const box = await page.getByRole("button", { name, exact: true }).boundingBox();
+  await page.getByRole("button", { name: "Language: English" }).click();
+  for (const name of ["中文", "English", "Español"]) {
+    const box = await page.getByRole("menuitemradio", { name, exact: true }).boundingBox();
     expect(box, name).not.toBeNull();
     expect(box!.x + box!.width, name).toBeLessThanOrEqual(PHONE.width);
   }
+  await page.keyboard.press("Escape");
 }
 async function getJson(request: APIRequestContext, path: string) { const response = await request.get(path); expect(response.ok(), path).toBe(true); return response.json(); }
