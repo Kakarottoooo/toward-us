@@ -195,7 +195,7 @@ test("WebRTC transcription is created as a realtime call with ASR input enabled"
     assert.equal(session.model, "gpt-realtime");
     assert.deepEqual(session.output_modalities, ["text"]);
     assert.equal(session.audio.input.transcription.model, "gpt-live-transcribe");
-    assert.equal(session.audio.input.transcription.language, "es");
+    assert.deepEqual(session.audio.input.transcription.languages, ["es"]);
     assert.equal(session.audio.input.turn_detection.create_response, false);
   } finally {
     globalThis.fetch = originalFetch;

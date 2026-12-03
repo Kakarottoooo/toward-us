@@ -14,12 +14,12 @@ const GRAPH_TABLES = Object.freeze({
   outcomes: "outcome_reviews", outcomeResponses: "outcome_review_responses", notifications: "notifications",
   consentEvents: "consent_events", productEvents: "product_events", togetherConversations: "together_conversations", nativePushDevices: "native_push_devices",
   spaces: "relationship_spaces", spaceItems: "relationship_space_items", photos: "relationship_photos", chatImports: "relationship_chat_imports", feedback: "product_feedback",
-  characters: "relationship_characters", aiUsage: "ai_usage", togetherArchives: "together_archives", matches: "relationship_matches", purchases: "purchases", betaCodes: "beta_codes", referrals: "referrals",
+  characters: "relationship_characters", aiUsage: "ai_usage", togetherArchives: "together_archives", matches: "relationship_matches", purchases: "purchases", betaCodes: "beta_codes", referrals: "referrals", faceToFaceCalls: "face_to_face_calls",
 });
 
 const METERING = new Set(["productEvents", "aiUsage"]);
 // Older Us messages are read on demand (together-domain's history and daily-question lookups), never with every snapshot.
-const ON_DEMAND = new Set(["togetherArchives", "matches", "purchases", "betaCodes", "referrals"]);
+const ON_DEMAND = new Set(["togetherArchives", "matches", "purchases", "betaCodes", "referrals", "faceToFaceCalls"]);
 
 export async function createPostgresStore(databaseUrl) {
   const rawPool = new Pool({ connectionString: databaseUrl, max: Number(process.env.DB_POOL_SIZE || 5), ssl: databaseUrl.includes("localhost") ? false : { rejectUnauthorized: false } });
@@ -387,6 +387,26 @@ export async function createPostgresStore(databaseUrl) {
     async listRecordsForJob(collection) {
       return (await pool.query(`select * from ${graphTable(collection)} order by created_at`)).rows.map(mapGraphRecord);
     },
+    async listFaceCallsForJob({ relationshipId, now }) {
+      const result = relationshipId
+        ? await pool.query("select * from face_to_face_calls where relationship_id=$1 and status in ('ringing','active')", [relationshipId])
+        : await pool.query(`select * from face_to_face_calls where
+          (status='ringing' and (data->>'ringUntil')::bigint <= $1)
+          or (status='active' and (data->>'deadline')::bigint <= $1)
+          or (data->>'purgedAt' is null and data->>'deleteAt' is not null and (data->>'deleteAt')::bigint <= $1)
+          order by created_at limit 100`, [now]);
+      return result.rows.map(mapGraphRecord);
+    },
+    async updatePurgedFaceCall(id, relationshipId, now) {
+      const at = new Date(now).toISOString();
+      const call = mapGraphRecord((await pool.query(`update face_to_face_calls set version=version+1,updated_at=$4,
+        data=data || jsonb_build_object('rows','[]'::jsonb,'summary',null,'purgedAt',$3::bigint)
+        where id=$1 and relationship_id=$2 and data->>'purgedAt' is null and (data->>'deleteAt')::bigint <= $3 returning *`, [id, relationshipId, now, at])).rows[0]);
+      if (!call) return null;
+      const memory = mapGraphRecord((await pool.query(`update relationship_memories set updated_at=$3::text::timestamptz,
+        data=(data-'evidence') || jsonb_build_object('text','','deletedAt',$3::text) where id=$1 and relationship_id=$2 returning *`, [`face-history:${id}`, relationshipId, at])).rows[0]);
+      return { call, memory };
+    },
     async relationshipSnapshotForUser(userId) {
       // Usage events and AI call counters are metering rows; keeping them out of every snapshot stops hot paths from loading them.
       const entries = (await mapCollections(async (collection) => METERING.has(collection) || ON_DEMAND.has(collection) ? null : [collection, await store.listRelationshipRecordsForUser(collection, userId)])).filter(Boolean);
@@ -477,6 +497,10 @@ async function migrate(pool) {
       where data->>'kind'='bug' and data->>'feedbackReward' is null and status in ('shipped','duplicate','fixed');
     create unique index if not exists referrals_code_idx on referrals ((data->>'code')) where data->>'kind'='profile';
     create index if not exists referrals_inviter_idx on referrals ((data->>'inviterId')) where data->>'kind'='claim';
+    create index if not exists face_call_rings_due_idx on face_to_face_calls (((data->>'ringUntil')::bigint)) where status='ringing';
+    create index if not exists face_call_deadlines_idx on face_to_face_calls (((data->>'deadline')::bigint)) where status='active';
+    create index if not exists face_call_purges_due_idx on face_to_face_calls (((data->>'deleteAt')::bigint))
+      where data->>'purgedAt' is null and data->>'deleteAt' is not null;
   `);
 }
 

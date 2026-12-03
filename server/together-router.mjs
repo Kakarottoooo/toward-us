@@ -83,10 +83,13 @@ export function createTogetherRouter({ store, mediator, emit = () => {}, activit
     if (!conversation) throw decisionError(409, "pairing_required");
     if (hint(req)) translator.ensure({ relationshipId, userId, language: hint(req), messages: conversation.messages });
     const { activeAgreements, openCommitments, pendingAgreement } = buildTogetherContext(snapshot, relationshipId);
+    const revisableFaceAgreements = writable(context) && !pendingAgreement ? snapshot.agreements
+      .filter((item) => item.relationshipId === relationshipId && item.visibility === "shared" && item.sourceTogetherId === conversation.id && item.sourceCallId && item.status === "draft" && !item.archivedAt && !item.withdrawnAt)
+      .map(({ id, version, title, summary, terms, unresolvedPoints }) => ({ id, version, title, summary, terms, unresolvedPoints })) : [];
     // The next time they meet (a "meetup" date Pinky kept), counted down in Us and on Coming up.
     const day = (() => { try { return new Date().toLocaleDateString("en-CA", { timeZone: validZone(req.query?.timezone) ? req.query.timezone : "UTC" }); } catch { return new Date().toISOString().slice(0, 10); } })();
     const meetup = (snapshot.milestones || []).filter((item) => item.relationshipId === relationshipId && item.type === "meetup" && !item.archivedAt && typeof item.date === "string" && item.date >= day).sort((a, b) => a.date.localeCompare(b.date))[0];
-    res.json({ conversation: projectRecord(conversation, userId), pendingAgreement, activeAgreements, openCommitments, readOnly: !writable(context), nextMeeting: meetup ? { id: meetup.id, date: meetup.date, title: meetup.title } : null, care: await careNoteFor(store, userId, day).catch(() => null), pet, members: context.members.map((member) => ({ id: member.userId, name: member.user.name, role: member.role })) });
+    res.json({ conversation: projectRecord(conversation, userId), pendingAgreement, revisableFaceAgreements, activeAgreements, openCommitments, readOnly: !writable(context), nextMeeting: meetup ? { id: meetup.id, date: meetup.date, title: meetup.title } : null, care: await careNoteFor(store, userId, day).catch(() => null), pet, members: context.members.map((member) => ({ id: member.userId, name: member.user.name, role: member.role })) });
   });
 
   // "更早的消息": a page of what came before the message `before` (the oldest one the App holds), from the working set and
@@ -206,7 +209,8 @@ export function createTogetherRouter({ store, mediator, emit = () => {}, activit
   router.post("/together/agreements/draft", async (req, res) => {
     const userId = req.auth.user.id;
     const result = await transaction(req, async (tx, _context, relationshipId) => {
-      const agreement = await draftAgreementFromTogether(tx, { relationshipId, userId, values: req.body?.title ? req.body : null, language: hint(req) });
+      const revision = req.body?.agreementId ? { id: req.body.agreementId, version: req.body.version } : null;
+      const agreement = await draftAgreementFromTogether(tx, { relationshipId, userId, values: req.body?.title ? req.body : null, language: hint(req), revision });
       const { conversation } = await ensureTogetherConversation(tx, { relationshipId, userId });
       return { agreement, conversation };
     });

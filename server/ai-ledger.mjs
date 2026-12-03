@@ -258,10 +258,10 @@ export function modelFor(provider, model) {
 }
 
 export const servingAiAccounts = () => Boolean(ledger);
-export async function checkCurrentAiPermission() {
+export async function checkCurrentAiPermission(userId) {
   if (!ledger) return; // Standalone model evaluation does not serve application accounts.
   const who = currentAiUser();
-  await requireAiPermission(ledger.store, currentAiCall()?.userId || who?.userId, who?.language, currentAiCall()?.feature);
+  await requireAiPermission(ledger.store, userId || currentAiCall()?.userId || who?.userId, who?.language, currentAiCall()?.feature);
 }
 
 // SDKs can retry internally. Check again immediately before each network attempt.

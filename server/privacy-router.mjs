@@ -14,6 +14,7 @@ import { REWARD_LOCK } from "./reward-ledger.mjs";
 import { createEmailSender, resetMessage } from "./email.mjs";
 import { createAuthLimits, tooManyTries } from "./auth-limits.mjs";
 import { requestLanguage } from "./request-language.mjs";
+import { endFaceCallsForPair, hasPair } from "./face2face-records.mjs";
 
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 const hash = (value) => createHash("sha256").update(String(value)).digest("hex");
@@ -298,17 +299,20 @@ export function createPrivacyRouter({ store, production = false, closeConnection
       // The partner left behind is told once, by the name they knew, next time they open the App (QA round 7).
       const partner = context?.relationship.status === "active" ? context.members.find((member) => member.userId !== req.auth.user.id) : null;
       if (partner) await updateSettings(partner.userId, (record) => { record.partnerDeleted = { name: context.members.find((member) => member.userId === req.auth.user.id)?.user?.name || "", relationshipId: context.relationship.id, at: new Date().toISOString(), seenAt: null, reason: "left" }; }, tx);
-      return tx.leaveRelationship(req.auth.user.id);
+      const current = await tx.getRelationshipContext(req.auth.user.id);
+      const faceCalls = hasPair(current) ? await endFaceCallsForPair(tx, current.relationship.id, Date.now()) : [];
+      const result = await tx.leaveRelationship(req.auth.user.id);
+      return result && { ...result, faceCalls };
     });
     // Both members hear "pairing.updated" (status "ended") before their streams close, and their Just me greetings stop
     // naming each other.
-    if (ended) { await onPairingEnded(ended.memberIds, ended.relationshipId); closeConnections(ended.memberIds); }
+    if (ended) { await onPairingEnded(ended.memberIds, ended.relationshipId, ended.faceCalls); closeConnections(ended.memberIds); }
     await audit(store, req.auth.user.id, "relationship.left"); res.json({ ended: Boolean(ended) });
   });
   router.delete("/privacy/account", async (req, res) => {
     confirm(req);
     const context = await store.getRelationshipContext(req.auth.user.id);
-    const files = await store.transaction(context ? `relationship:${context.relationship.id}` : `user:${req.auth.user.id}`, async (tx) => {
+    const { files, faceCalls } = await store.transaction(context ? `relationship:${context.relationship.id}` : `user:${req.auth.user.id}`, async (tx) => {
       await tx.acquireRewardLock?.(REWARD_LOCK);
       await reauthenticate(req, tx);
       const paths = await privateFiles(tx, req.auth.user.id);
@@ -323,11 +327,13 @@ export function createPrivacyRouter({ store, production = false, closeConnection
       // knew, and keeps their shared history to read (GET /privacy/former-us), read-only.
       const partner = context?.relationship.status === "active" ? context.members.find((member) => member.userId !== req.auth.user.id) : null;
       if (partner) await updateSettings(partner.userId, (record) => { record.partnerDeleted = { name: context.members.find((member) => member.userId === req.auth.user.id)?.user?.name || "", relationshipId: context.relationship.id, at: new Date().toISOString(), seenAt: null }; }, tx);
-      await tx.deleteAccount(req.auth.user.id); return paths;
+      const current = await tx.getRelationshipContext(req.auth.user.id);
+      const faceCalls = hasPair(current) ? await endFaceCallsForPair(tx, current.relationship.id, Date.now()) : [];
+      await tx.deleteAccount(req.auth.user.id); return { files: paths, faceCalls };
     });
     await removeFiles(files);
     // The partner left behind hears the pairing ended, and their Just me greeting no longer names the deleted account.
-    if (context && context.members.length > 1) await onPairingEnded(context.members.map((member) => member.userId), context.relationship.id).catch(() => {});
+    if (context && context.members.length > 1) await onPairingEnded(context.members.map((member) => member.userId), context.relationship.id, faceCalls).catch(() => {});
     closeConnections(context?.members.map((member) => member.userId) || [req.auth.user.id]);
     await onAiWithdrawal(req.auth.user.id).catch(() => {});
     clearSessionCookie(res, production); res.status(204).end();

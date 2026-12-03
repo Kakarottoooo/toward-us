@@ -69,7 +69,7 @@ export async function relationshipApi<T>(path: string, options: RequestInit = {}
   const result = await network<T>(path, options);
   if (cacheable(path, options) && Date.now() >= quietUntil) { cache.set(path, result); persist(); }
   // Chat traffic (messages, receipts, status) never changes these pages directly; a page still refreshes underneath on open.
-  else if ((options.method || "GET").toUpperCase() !== "GET" && !/^\/api\/(together|assistant|agent|me\/language|push|metrics)\b/.test(path)) forget();
+  else if ((options.method || "GET").toUpperCase() !== "GET" && !/^\/api\/(together|assistant|agent|me\/language|push|metrics|face-to-face)\b/.test(path)) forget();
   return result;
 }
 
@@ -79,7 +79,7 @@ async function network<T>(path: string, options: RequestInit): Promise<T> {
     credentials: "same-origin",
     headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers },
   }).catch(error => {
-    if (error instanceof TypeError) throw new Error(apiErrorText({ code: "network_unavailable" }, 0, currentLanguage()));
+    if (error instanceof TypeError) throw Object.assign(new Error(apiErrorText({ code: "network_unavailable" }, 0, currentLanguage())), { code: "network_unavailable" });
     throw error;
   });
   const payload = response.status === 204 ? {} : await response.json().catch(() => ({}));

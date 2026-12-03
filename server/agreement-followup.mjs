@@ -89,7 +89,7 @@ export async function followThroughAgreement({ store, mediator, agreementId, use
     if (!fresh || fresh.status !== "active" || fresh.version !== agreement.version || fresh.followedUp?.version === fresh.version) return null;
     const now = new Date(), effectiveAt = fresh.effectiveAt || now.toISOString();
     // A review date the two set themselves stays; otherwise Pinky checks in a week after the agreement took effect.
-    const reviewAt = fresh.reviewAt || new Date(Date.parse(effectiveAt) + WEEK).toISOString();
+    const reviewAt = fresh.reviewAt || new Date(Date.parse(effectiveAt) + (fresh.sourceCallId ? 3 * DAY : WEEK)).toISOString();
     // Commitments of an earlier version of this agreement are closed: the version both approved replaces them.
     for (const old of (await tx.listRelationshipRecordsForUser("commitments", userId)).filter((item) => item.agreementId === fresh.id && item.agreementVersion !== fresh.version && !item.archivedAt && item.origin !== "conversation")) {
       await tx.updateRelationshipRecordForUser("commitments", old.id, userId, (draft) => { draft.status = "superseded"; draft.archivedAt = now.toISOString(); draft.version += 1; });

@@ -15,6 +15,9 @@ import { ImportCard } from "../imports/ImportCard";
 import { useImportDisclosure } from "../imports/ImportDisclosure";
 import { importAction, importPastedChat, isChatFile, listImports, looksLikePastedChat, uploadChatFile } from "../imports/imports";
 import { CallPanel, CallRecord } from "../call/CallPanel";
+import { FaceInvitation, FaceLivePanel, FaceModePicker, FaceSummary } from "../call/FaceToFace";
+import { AgreementEditor } from "../decisions/DecisionControls";
+import { faceActive, faceProblem, faceTitle, useFaceSession, type FaceCall, type facePost } from "../call/faceSession";
 import { togetherStats } from "../moments/together";
 import { StoryCard, StoryView, type Story } from "../story/StoryCard";
 import { CharacterOffer, characterOwed } from "./OnboardingTour";
@@ -56,7 +59,7 @@ type Session = { id: string; language: Language; timezone: string; version: numb
 type Ref = Partial<ConversationSource> & { type: string; id: string; version?: number; title?: string; url?: string; requestFor?: string; system?: string; openOn?: string };
 type SharedMessage = { nudgedAt?: string; partnerAnswered?: boolean; removedAt?: string; deliveredAt?: string; readAt?: string; replyTo?: string; id: string; role: "member" | "agent"; actorUserId: string | null; recordedByUserId?: string; kind: "text" | "relay" | "agreement_card" | "reminder" | "review" | "call" | "story" | "daily_question" | "nudge" | "letter_sealed" | "letter" | "game" | "match_invite" | "watch_check"; watch?: { title: string; date: string }; watchAnswer?: { by: string; finished: boolean } | null; game?: GameRound; match?: { id: string; game: string; invitedBy: string }; call?: CallTranscript; story?: Story; answers?: DailyAnswers & GameAnswers; dailyPlay?: DailyPlay; day?: string; text: string; i18n?: Partial<Record<Language, string>>; translations?: Partial<Record<Language, { text: string; options?: string[] }>>; refs: Ref[]; createdAt: string; photoIds?: string[] };
 type Draft = { title: string; summary: string; terms: string[]; unresolvedPoints?: string[] };
-type Together = { pet?: PetView | null; care?: { name: string } | null; nextMeeting?: { id: string; date: string; title: string } | null; conversation: { id: string; version?: number; messages: SharedMessage[]; draftAgreement: Draft | null; zones?: Record<string, string>; archived?: { chunks: number; messages: number } }; pendingAgreement: (Draft & { id: string; version: number; status: string; approvedBy?: string[] }) | null; readOnly: boolean; members: Array<{ id: string; name: string }> };
+type Together = { pet?: PetView | null; care?: { name: string } | null; nextMeeting?: { id: string; date: string; title: string } | null; conversation: { id: string; version?: number; messages: SharedMessage[]; draftAgreement: Draft | null; zones?: Record<string, string>; archived?: { chunks: number; messages: number } }; pendingAgreement: (Draft & { id: string; version: number; status: string; approvedBy?: string[] }) | null; revisableFaceAgreements?: Array<Draft & { id: string; version: number }>; readOnly: boolean; members: Array<{ id: string; name: string }> };
 type ApiError = Error & { status?: number; code?: string };
 type SharedRecipient = "partner" | "assistant";
 type SharedSend = { text: string; itemId: string; photoIds: string[]; speaker: "me" | "partner"; recipient?: SharedRecipient };
@@ -171,6 +174,11 @@ export function ConversationHome({ user, pairing, language, aiOff = false, aiOff
   // A link to the spaces without naming one opens the menu, where the spaces are listed.
   const [drawer, setDrawer] = useState(() => { const params = new URLSearchParams(location.search); return params.get("view") === "space" && !params.get("space"); });
   const [call, setCall] = useState<{ channel: Channel; sessionId: string | null } | null>(null);
+  const face = useFaceSession(paired, language);
+  const [facePicker, setFacePicker] = useState(false), [faceBusy, setFaceBusy] = useState(false);
+  const [localFaceEnd, setLocalFaceEnd] = useState<{ id: string; action: string } | null>(null);
+  const faceRequest = useRef<string | null>(null);
+  const currentFace = face.call?.id === localFaceEnd?.id ? null : face.call;
   const [openStory, setOpenStory] = useState<Story | null>(null);
   // The couple's own character, shared by both; it floats under the top row once one of them has made it.
   const { character: mascot, refresh: refreshMascot, loaded: mascotLoaded } = useCoupleCharacter(paired);
@@ -662,11 +670,50 @@ ${text}` : text, target);
   }, [together, channel, user.id]);
   const startCall = async () => {
     keyboard.hide(); voice.stop(); setNotice("");
+    if (channel === "us") {
+      if (paired && !faceActive(currentFace)) { faceRequest.current = null; setFacePicker(true); }
+      return;
+    }
     // AI off: no call and no assistant session; Just me's card says why and how to turn AI on (QA round 4).
     if (aiOff) { setAiOffWhy(t("和 Ourever 通话需要用到 AI。", "Calling Ourever needs AI.", "Llamar a Ourever necesita la IA.")); switchChannel("me"); return; }
-    if (channel === "us") { setCall({ channel: "us", sessionId: null }); return; }
     try { const active = await ensureSession(); setCall({ channel: "me", sessionId: active?.id || null }); } catch (error) { setNotice((error as Error).message); }
   };
+  const startFace = async (mode: FaceCall["mode"]) => {
+    if (faceBusy || faceActive(currentFace)) return;
+    keyboard.hide(); voice.stop(); setNotice(""); setFaceBusy(true);
+    try {
+      faceRequest.current ||= crypto.randomUUID();
+      await face.start(mode, faceRequest.current);
+      faceRequest.current = null; setFacePicker(false); switchChannel("us");
+    } catch (error) { setFacePicker(false); setNotice(faceProblem(language, error)); }
+    finally { setFaceBusy(false); }
+  };
+  const actFace = async (action: string, fields?: Parameters<typeof facePost>[2]) => {
+    if (!currentFace) return;
+    try { return await face.act(currentFace.id, action, fields); }
+    catch (error) {
+      if (action !== "end" || ((error as { code?: string }).code !== "network_unavailable" && (error as Error).name !== "TimeoutError" && !face.offlineAt)) throw error;
+      setLocalFaceEnd({ id: currentFace.id, action });
+    }
+  };
+  const answerFace = async (action: string) => {
+    keyboard.hide(); voice.stop(); setFaceBusy(true); setNotice("");
+    try { await actFace(action); }
+    catch (error) { setNotice(faceProblem(language, error)); }
+    finally { setFaceBusy(false); }
+  };
+  useEffect(() => {
+    if (!localFaceEnd || face.offlineAt !== null) return;
+    const send = () => { void face.act(localFaceEnd.id, localFaceEnd.action).then(() => setLocalFaceEnd(null)).catch(() => {}); };
+    window.addEventListener("online", send);
+    send();
+    return () => window.removeEventListener("online", send);
+  }, [localFaceEnd, face.offlineAt, face.act]);
+  useEffect(() => {
+    if (currentFace?.status === "ended" && currentFace.endedBy !== user.id) setNotice(currentFace.endedBy
+      ? t("TA 结束了通话。", "Your partner ended the call.", "Tu pareja terminó la llamada.")
+      : t("通话已结束。", "The call has ended.", "La llamada terminó."));
+  }, [currentFace?.id, currentFace?.status, currentFace?.endedBy, user.id, language]);
   // "Call Ourever" on What Ourever can do (QA round 5) arrives with call=1: start the call here (or show why it needs AI),
   // once. Read on the first render, before the effect above cleans the address, so a reload doesn't call again.
   const callAsked = useRef(new URLSearchParams(location.search).get("call") === "1");
@@ -997,10 +1044,10 @@ ${text}` : text, target);
     try { await relationshipApi(`/api/together/agreements/${id}/${action}`, jsonBody({ version, language })); if (action === "approve") setApproved((items) => [...items, `${id}:${version}`]); await loadTogether(); }
     catch (error) { setNotice(errorText(error as ApiError)); await loadTogether(); } finally { setBusy(false); }
   };
-  const draftAgreement = async () => {
+  const draftAgreement = async (values: Record<string, unknown> = {}) => {
     setBusy(true); setNotice("");
-    try { await relationshipApi("/api/together/agreements/draft", jsonBody({ language })); await loadTogether(); }
-    catch (error) { setNotice(errorText(error as ApiError)); } finally { setBusy(false); }
+    try { await relationshipApi("/api/together/agreements/draft", jsonBody({ ...values, language })); await loadTogether(); return true; }
+    catch (error) { setNotice(errorText(error as ApiError)); return false; } finally { setBusy(false); }
   };
   const previousPairing = useRef(pairing?.status);
   const joinedHere = useRef(false);
@@ -1227,11 +1274,13 @@ ${text}` : text, target);
     if (message.kind === "agreement_card") {
       const ref = message.refs.find((item) => item.type === "agreement");
       const live = ref && pendingAgreement && pendingAgreement.id === ref.id && pendingAgreement.version === ref.version && !together?.readOnly;
+      const revision = together?.revisableFaceAgreements?.find((item) => item.id === ref?.id && item.version === ref?.version);
       const version = ref?.version || 1;
       return <article key={message.id} className={`conversation-card agreement-card ${live ? "is-live" : ""}`} data-testid="agreement-card"><header><UsersThree size={16} />{t("约定", "Agreement", "Acuerdo")}</header>{live ? <AgreementBody agreement={pendingAgreement!} language={language} onChanged={loadTogether} /> : <p>{text}</p>}
         {live && (approved.includes(`${ref!.id}:${version}`) || pendingAgreement!.approvedBy?.includes(user.id) ? <small className="card-state"><CheckCircle size={16} weight="fill" />{t(`你同意了，等${partnerName}点头`, `You said yes. Waiting for ${partnerName}.`, `Dijiste que sí. Esperando a ${partnerName}.`)}</small> : <>
           {pendingAgreement!.approvedBy?.some((id) => id !== user.id) && <small className="card-state">{t(`${partnerName}已经同意了，就差你`, `${partnerName} already said yes. It's up to you.`, `${partnerName} ya dijo que sí. Falta tu respuesta.`)}</small>}
           <div className="card-actions"><button className="card-primary" disabled={busy} onClick={() => void decide(ref!.id, version, "approve")}><CheckCircle size={18} weight="fill" />{t("我同意", "I agree", "Estoy de acuerdo")}</button><button disabled={busy} onClick={() => void decide(ref!.id, version, "request-change")}>{t("我想改一下", "I'd change something", "Quiero cambiar algo")}</button></div></>)}
+        {revision && <details><summary>{t("修改约定", "Revise agreement", "Revisar acuerdo")}</summary><AgreementEditor key={`${revision.id}:${revision.version}`} language={language} draft={revision} busy={busy} onConfirm={(values) => draftAgreement({ ...values, agreementId: revision.id, version: revision.version })} /></details>}
       </article>;
     }
     if (message.kind === "match_invite" && message.match) return <MatchInviteCard key={message.id} match={message.match} userId={user.id} partnerName={partnerName} language={language} onOpen={openGames} />;
@@ -1239,7 +1288,11 @@ ${text}` : text, target);
     if (message.kind === "watch_check") return <WatchCheckCard key={message.id} language={language} text={text} answer={message.watchAnswer} members={together?.members || []} onAnswer={(finished) => void answerWatch(message.id, finished)} />;
     if (message.kind === "daily_question") return playTogether && message.id === todayQuestion?.id ? null : questionEntry(message, text);
     if (message.kind === "story" && message.story) { const story = message.story; return <div key={message.id} className="conversation-turn"><StoryCard language={language} story={story} onOpen={() => { keyboard.hide(); setOpenStory(story); }} /></div>; }
-    if (message.kind === "call" && message.call) return <CallRecord key={message.id} language={language} title={text} call={message.call} />;
+    if (message.kind === "call") {
+      const faceRef = message.refs.find((ref) => ref.type === "face_call");
+      if (faceRef) return <FaceSummary key={message.id} id={faceRef.id} title={text} language={language} readOnly={readOnly} />;
+      if (message.call) return <CallRecord key={message.id} language={language} title={text} call={message.call} />;
+    }
     if (message.kind === "reminder" || message.kind === "review") {
       const outcome = message.refs.find((item) => item.type === "outcome");
       // An agreement's check-in is answered in one tap (save time, not kill time, 11-07): the answer goes to Ourever as this
@@ -1368,6 +1421,9 @@ ${text}` : text, target);
 
   // The very first open on a phone (nothing kept yet): the conversation's frame at once, with quiet placeholder lines
   // where messages arrive, instead of a page of "正在打开对话…" (founder 11-26: even a first download opens instantly).
+  if (channel === "us" && currentFace?.status === "active" && !call) return <div className="paper-screen conversation-home" data-feedback-view="call" data-layer-open="">
+    <FaceLivePanel key={currentFace.id} call={currentFace} language={language} userId={user.id} offlineAt={face.offlineAt} onAction={actFace} onReconnect={face.refresh} />
+  </div>;
   if (!conversationVisible) return <div className="paper-screen conversation-home conversation-skeleton" aria-busy="true" data-testid="booting">
     <span className="visually-hidden" role="status">{t("正在打开对话…", "Opening your conversation…", "Abriendo tu conversación…")}</span>
     <header className="conversation-header" aria-hidden="true"><div className="conversation-topline">
@@ -1391,7 +1447,7 @@ ${text}` : text, target);
         </div>}
         {channel === "us" && paired && <button className="conversation-call conversation-heart" onClick={() => void missYou()} aria-label={t("想你了", "Thinking of you", "Pienso en ti")} title={t("想你了", "Thinking of you", "Pienso en ti")} data-testid="miss-you"><Heart size={22} weight="fill" /></button>}
         {recall.dateButton}
-        <button className="conversation-call" onClick={() => void startCall()} disabled={Boolean(call) || (channel === "us" && !paired)} aria-label={t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} title={t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} data-testid="start-call"><Phone size={22} /></button>
+        <button className="conversation-call" onClick={() => void startCall()} disabled={Boolean(call) || (channel === "us" && (!paired || faceActive(currentFace)))} aria-label={channel === "us" ? faceTitle(language) : t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} title={channel === "us" ? faceTitle(language) : t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} data-testid="start-call"><Phone size={22} /></button>
       </div>
       {channel === "me" && stage !== "together" && <PeopleRow language={language} people={people} current={thread} unread={people.filter((item) => item.id !== thread && item.thread?.lastFrom === "assistant" && item.thread.updatedAt > (seen[item.id] || "")).map((item) => item.id)} brainUnread={brainUnread} onBrain={() => openThread(null)} onOpen={(item) => openThread(item.id)} onAdd={() => fileRef.current?.click()} />}
       {channel === "me" && !paired && !inviteBarHidden && <InviteBar state={invitation} onEnterCode={enterPartnerCode} onDismiss={hideInviteBar} />}
@@ -1403,6 +1459,13 @@ ${text}` : text, target);
       {channel === "us" && paired && together && (() => { const partner = together.members.find((member) => member.id !== user.id); return partner ? <DistanceBar language={language} partnerName={partner.name || t("TA", "Your partner", "Tu pareja")} partnerZone={together.conversation.zones?.[partner.id] || null} daily={readOnly ? undefined : dailyChip} nextMeeting={together.nextMeeting || null} care={Boolean(together.care)} onInteract={() => { keyboard.hide(); setInteraction("touch"); }} /> : null; })()}
       {recall.controls}
     </header>
+    <FaceModePicker language={language} open={facePicker} busy={faceBusy} onOpenChange={setFacePicker} onChoose={(mode) => void startFace(mode)} onVoiceCall={() => {
+      setFacePicker(false);
+      setCall({ channel: "us", sessionId: null });
+    }} />
+    {channel === "us" && currentFace?.status === "ringing" && <FaceInvitation call={currentFace} language={language} userId={user.id} busy={faceBusy} onAction={(action) => void answerFace(action)} />}
+    {channel === "me" && !usHidden && faceActive(currentFace) && <button className="face-plain" type="button" onClick={() => switchChannel("us")} data-testid="face-back-to-us">{currentFace?.status === "ringing" ? t("我们俩有一通邀请", "Call invitation in Us", "Hay una invitación en Nosotros") : t("回到当面说开", "Return to Talk It Through", "Volver a Hablemos cara a cara")}</button>}
+    {localFaceEnd && <p className="face-note" role="status">{t("本机通话已结束，恢复连接后会同步。", "You left this call. It will sync when you're back online.", "Saliste de la llamada. Se sincronizará al recuperar la conexión.")}</p>}
     <div className="conversation-stream"><MobileScroll className="conversation-scroll"><main ref={conversationContent} className={`conversation-thread${channel === "me" && emptyPrivateChat && !aiOff ? " has-reply-coach" : ""}`} aria-live="polite">{recall.active ? recall.history : <>
       {channel === "me" ? <>{session && (session.earlierPages || 0) > shownEarlier.page && <button type="button" className="conversation-earlier" disabled={loadingEarlierMe} onClick={() => void loadEarlierMe()} data-testid="earlier-me">{loadingEarlierMe ? t("正在找…", "Loading…", "Cargando…") : t("更早的消息", "Earlier messages", "Mensajes anteriores")}</button>}{sessionLoadFailed && !session && <div role="alert" className="conversation-retry"><span>{t("暂时无法打开私人对话。", "Your private conversation couldn’t load.", "No se pudo abrir tu conversación privada.")}</span><button onClick={() => setLoadAttempt(n => n + 1)}>{t("重试", "Retry", "Reintentar")}</button></div>}{emptyPrivateChat && !aiOff && meEmpty}{privateMessages.map((message, index) => {
         const cards = groupCards((message.cards || []).filter((card) => card.kind !== "chat_import" || importAt.get(card.id) === index)).map(privateCard);
