@@ -4,27 +4,30 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import express from "express";
+import { flushAiLedger, installAiLedger, recordAiCall } from "../server/ai-ledger.mjs";
 import { createAssistantRouter } from "../server/assistant-router.mjs";
 import { createFaceToFaceRouter } from "../server/face2face-router.mjs";
 import { DAY, FACE_CALLS, tickFaceCalls } from "../server/face2face-records.mjs";
-import { setAiConsent } from "../server/privacy-router.mjs";
+import { createPrivacyRouter, setAiConsent } from "../server/privacy-router.mjs";
+import { createMediator } from "../server/mediator.mjs";
 import { createReminderService } from "../server/reminder-service.mjs";
 import { createFileStore } from "../server/store.mjs";
 import { createVoiceCallRouter } from "../server/voice-call.mjs";
 import { createTogetherRouter } from "../server/together-router.mjs";
+import { mockModeration } from "./helpers/moderation.mjs";
 
 const summary = { firstNeed: "A predictable schedule", secondNeed: "A little rest", common: "Make dinner easier", nextStep: "Write tomorrow's chores together at dinner." };
 const turn = { say: "What matters to each of you here?", suggestPause: false };
 const SDP = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n";
 
-async function fixture(t, { model } = {}) {
+async function fixture(t, { model, providerStart } = {}) {
   const base = resolve("work", "face2face-tests");
   await mkdir(base, { recursive: true });
   const directory = await mkdtemp(join(base, "case-"));
   const store = await createFileStore(join(directory, "store.json"));
   const users = ["Alex", "Blair", "Other"].map((name) => ({ id: randomUUID(), name }));
   for (const user of users) {
-    await store.createUser({ ...user, email: `${user.id}@example.invalid`, passwordHash: "test", createdAt: new Date().toISOString() });
+    await store.createUser({ ...user, email: `${user.id}@example.invalid`, passwordHash: "federated", createdAt: new Date().toISOString() });
     await store.transaction(`user:${user.id}`, (tx) => setAiConsent(tx, user.id, true));
   }
   const [a, b, c] = users.map((user) => user.id);
@@ -32,7 +35,7 @@ async function fixture(t, { model } = {}) {
   await store.createInvitation({ relationship: { id: relationshipId, status: "pending" }, membership: { relationshipId, userId: a, role: "A" }, invitation: { code: relationshipId, relationshipId, createdByUserId: a, expiresAt: "2099-01-01T00:00:00.000Z" } });
   await store.acceptInvitation(relationshipId, b, new Date().toISOString());
   let now = Date.now();
-  const events = [], pushes = [], calls = [], voice = [];
+  const events = [], pushes = [], calls = [], voice = [], stopped = [];
   const emit = (record, eventType, owner) => events.push({ id: record.id, eventType, owner });
   const mediator = {
     async structured(params) {
@@ -40,15 +43,23 @@ async function fixture(t, { model } = {}) {
       if (model) return model(params);
       return params.name === "face_summary" ? summary : params.name === "agreement_commitments" ? { commitments: [] } : turn;
     },
-    async createRealtimeSession(params) { voice.push(params); return params.sdp; },
+    async createRealtimeSession(params) {
+      const providerId = `provider-${voice.push(params)}`;
+      await providerStart?.();
+      return params.includeProviderId ? { sdp: params.sdp, providerId } : params.sdp;
+    },
+    async endRealtimeById(id) { stopped.push(id); },
   };
   const app = express();
   app.use(express.json());
-  app.use((req, _res, next) => { const user = users.find((item) => item.id === req.get("x-test-user")); if (user) req.auth = { user }; next(); });
+  app.use((req, _res, next) => { const user = users.find((item) => item.id === req.get("x-test-user")); if (user) req.auth = { user, session: { provider: "google", createdAt: new Date().toISOString() } }; next(); });
   const assistant = createAssistantRouter({ store, mediator, reminderService: createReminderService({ store }), emit });
   app.use("/api", assistant);
-  app.use("/api", createFaceToFaceRouter({ store, mediator, assistant: assistant.assistant, emit, notify: async (id, payload) => { pushes.push({ id, payload }); }, clock: () => now }));
-  app.use("/api", createVoiceCallRouter({ store, mediator, clock: () => now }));
+  const voiceRouter = createVoiceCallRouter({ store, mediator, clock: () => now });
+  const faceRouter = createFaceToFaceRouter({ store, mediator, voiceCalls: voiceRouter, emit, notify: async (id, payload) => { pushes.push({ id, payload }); }, clock: () => now });
+  app.use("/api", faceRouter);
+  app.use("/api", voiceRouter);
+  app.use("/api", createPrivacyRouter({ store, onPairingEnded: (members, relationshipId, ended) => Promise.all([...ended.map(faceRouter.finish), voiceRouter.stopFaceRealtime({ relationshipId })]) }));
   app.use("/api", createTogetherRouter({ store, mediator, emit }));
   const server = app.listen(0, "127.0.0.1");
   await new Promise((ready) => server.once("listening", ready));
@@ -62,9 +73,10 @@ async function fixture(t, { model } = {}) {
   const actResult = (id, action, user, fields = {}) => request(`/face-to-face/${id}/action`, { method: "POST", user, body: { action, turnId: randomUUID(), ...fields } });
   const act = async (...args) => { const response = await actResult(...args); assert.equal(response.status, 200, JSON.stringify(response.body)); return response.body.call; };
   const timeline = async (user = a) => (await request("/together?language=en", { user })).body.conversation.messages;
-  const voiceStart = (id, user = a) => request("/voice/start", { method: "POST", user, body: { channel: "us", faceCallId: id, language: "en", requestId: randomUUID(), sdp: SDP } });
+  const voiceStart = (id, user = a, requestId = randomUUID(), sdp = SDP) => request("/voice/start", { method: "POST", user, body: { channel: "us", faceCallId: id, language: "en", requestId, sdp } });
+  const transcribe = (id, user = a, sdp = SDP) => request(`/face-to-face/${id}/realtime`, { method: "POST", user, sdp });
   const reminders = createReminderService({ store, now: () => new Date(now), onAnnounce: emit });
-  return { a, b, c, relationshipId, store, calls, voice, voiceStart, pushes, events, request, start, read, actResult, act, timeline, reminders, time: () => now, advance: (ms) => { now += ms; }, tick: () => tickFaceCalls({ store, now, emit }) };
+  return { a, b, c, relationshipId, store, calls, voice, stopped, voiceStart, transcribe, pushes, events, request, start, read, actResult, act, timeline, reminders, time: () => now, advance: (ms) => { now += ms; }, tick: () => tickFaceCalls({ store, now, emit, onEnd: faceRouter.finish }) };
 }
 
 async function captionsAndEnd(f, id) {
@@ -237,4 +249,200 @@ test("AI failure keeps named captions and conversation usable, while AI consent 
   await f.store.transaction(`user:${f.b}`, (tx) => setAiConsent(tx, f.b, false));
   assert.equal((await f.request(`/face-to-face/${id}/realtime`, { method: "POST", sdp: SDP })).status, 403);
   assert.equal((await f.act(id, "end", f.b)).status, "ended");
+});
+
+test("empty summaries keep named captions without creating a shared experience", async (t) => {
+  for (const model of [() => ({ firstNeed: "", secondNeed: null, common: " ", nextStep: null }), () => { throw new Error("offline"); }]) {
+    const f = await fixture(t, { model });
+    const { id } = (await f.start("same")).body.call;
+    const ended = await captionsAndEnd(f, id);
+    assert.deepEqual(ended.rows.map((row) => row.speakerId), [f.a, f.b]);
+    assert.equal(await f.store.getRelationshipRecordForUser("memories", "face-history:" + id, f.a), null);
+  }
+});
+
+test("a stale summary claim can be taken over after a restart", async (t) => {
+  const f = await fixture(t);
+  const { id } = (await f.start("same")).body.call;
+  await captionsAndEnd(f, id);
+  await f.store.transaction(`relationship:${f.relationshipId}`, async (tx) => {
+    await tx.deleteRelationshipRecordForUser("memories", "face-history:" + id, f.a);
+    await tx.updateRelationshipRecordForUser(FACE_CALLS, id, f.a, (draft) => { draft.summary = null; draft.summaryState = f.time() - 1; });
+  });
+  for (let attempt = 0; attempt < 30 && !(await f.read(id, f.a)).summary; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((await f.read(id, f.a)).summary?.common, summary.common);
+  assert.equal(f.calls.filter((call) => call.name === "face_summary").length, 2);
+});
+
+test("face realtime dedupes both transports, meters seconds, and stops replaced, paused, ended and expired sessions", async (t) => {
+  const f = await fixture(t);
+  mockModeration(t);
+  installAiLedger({ store: f.store, now: () => new Date(f.time()), log: { log() {}, warn() {}, error() {} } });
+  t.after(() => installAiLedger({}));
+  const same = (await f.start("same")).body.call.id;
+  assert.equal((await f.voiceStart(same, f.a, "same")).status, 200);
+  assert.equal((await f.voiceStart(same, f.a, "same")).status, 200);
+  assert.equal((await f.voiceStart(same, f.a, "same", SDP + "a=changed")).body.code, "voice_already_active");
+  assert.equal(f.voice.length, 1);
+  f.advance(12_000);
+  assert.equal((await f.voiceStart(same)).status, 200);
+  assert.deepEqual(f.stopped, ["provider-1"]);
+  assert.equal((await f.voiceStart(same, f.a, "same")).body.code, "voice_start_already_attempted");
+  f.advance(8_000);
+  await f.act(same, "pause", f.b);
+  assert.deepEqual(f.stopped, ["provider-1", "provider-2"]);
+  await f.act(same, "resume", f.a);
+  assert.equal((await f.voiceStart(same)).status, 200);
+  f.advance(10_000);
+  await f.act(same, "end", f.b);
+  const two = (await f.start("two")).body.call.id;
+  await f.act(two, "join", f.b);
+  assert.equal((await f.transcribe(two)).status, 200);
+  assert.equal((await f.transcribe(two)).status, 200);
+  assert.equal((await f.transcribe(two, f.b)).status, 200);
+  assert.equal(f.voice.length, 5);
+  f.advance(30 * 60_000);
+  await f.tick();
+  assert.deepEqual(f.stopped.sort(), ["provider-1", "provider-2", "provider-3", "provider-4", "provider-5"]);
+  await flushAiLedger();
+  const rows = (await f.store.listRecordsForJob("aiUsage")).filter((row) => row.kind === "ai_ledger" && row.feature === "voice_call");
+  assert.deepEqual(rows.map((row) => row.audioSeconds).sort((a, b) => a - b), [8, 10, 12, 1800, 1800]);
+  assert.equal(rows.filter((row) => row.ownerUserId === f.b).length, 1);
+  assert.ok(rows.every((row) => row.spaceId === f.relationshipId));
+  assert.ok(rows.every((row) => row.estUsd > 0));
+});
+
+test("an in-flight face start reserves the slot and a concurrent pause stops the late provider answer", async (t) => {
+  const sent = Promise.withResolvers(), provider = Promise.withResolvers();
+  const f = await fixture(t, { providerStart: () => { sent.resolve(); return provider.promise; } });
+  const { id } = (await f.start("same")).body.call;
+  const first = f.voiceStart(id);
+  let paused;
+  try {
+    await sent.promise;
+    assert.equal((await f.voiceStart(id)).body.code, "voice_already_active");
+    paused = f.act(id, "pause", f.b);
+    for (let attempt = 0; attempt < 30 && !(await f.store.getRelationshipRecordForUser(FACE_CALLS, id, f.a)).pausedUntil; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok((await f.store.getRelationshipRecordForUser(FACE_CALLS, id, f.a)).pausedUntil);
+  } finally { provider.resolve(); }
+  assert.equal((await first).body.code, "voice_session_ended");
+  await paused;
+  assert.deepEqual(f.stopped, ["provider-1"]);
+});
+
+test("face realtime enforces kill switch and monthly/daily spend before opening either transport", async (t) => {
+  const f = await fixture(t);
+  installAiLedger({ store: f.store, log: { log() {}, warn() {}, error() {} } });
+  t.after(() => installAiLedger({}));
+  const same = (await f.start("same")).body.call.id;
+  const previous = process.env.AI_KILL_SWITCH;
+  process.env.AI_KILL_SWITCH = "1";
+  try { assert.equal((await f.voiceStart(same)).body.code, "voice_paused"); }
+  finally { if (previous === undefined) delete process.env.AI_KILL_SWITCH; else process.env.AI_KILL_SWITCH = previous; }
+  await f.act(same, "end", f.a);
+  const { id } = (await f.start("two")).body.call;
+  await f.act(id, "join", f.b);
+  recordAiCall({ userId: f.a, feature: "voice_call", provider: "openai", reportedUsd: 16 });
+  recordAiCall({ userId: f.b, feature: "voice_call", provider: "openai", reportedUsd: 2 });
+  await flushAiLedger();
+  assert.equal((await f.transcribe(id, f.a)).body.code, "voice_monthly_limit");
+  assert.equal((await f.transcribe(id, f.b)).body.code, "voice_daily_limit");
+  assert.equal(f.voice.length, 0);
+});
+
+test("leaving a pairing ends or misses its face call and due deletion still purges the former pair's record", async (t) => {
+  for (const mode of ["same", "two"]) {
+    const f = await fixture(t);
+    const saved = (await f.start("same")).body.call.id;
+    await captionsAndEnd(f, saved);
+    await f.act(saved, "delete", f.b);
+    const { id } = (await f.start(mode)).body.call;
+    if (mode === "same") assert.equal((await f.voiceStart(id)).status, 200);
+    const left = await f.request("/privacy/leave", { method: "POST", user: f.b, body: { confirm: true } });
+    assert.equal(left.status, 200);
+    assert.deepEqual(f.stopped, mode === "same" ? ["provider-1"] : []);
+    assert.equal((await f.request(`/face-to-face/${id}`)).status, 409);
+    f.advance(8001);
+    await f.tick();
+    const { graph } = await f.store.getPrivacySnapshot(f.a);
+    assert.equal(graph.faceToFaceCalls.find((call) => call.id === id).status, mode === "same" ? "ended" : "missed");
+    const purged = graph.faceToFaceCalls.find((call) => call.id === saved);
+    assert.deepEqual(purged.rows, []);
+    assert.equal(purged.summary, null);
+    assert.equal(graph.memories.find((memory) => memory.id === "face-history:" + saved).text, "");
+  }
+});
+
+test("a face agreement in draft is revised in place by the normal Us agreement route", async (t) => {
+  const f = await fixture(t);
+  const { id } = (await f.start("same")).body.call;
+  await captionsAndEnd(f, id);
+  const { agreementId } = await f.act(id, "agreement", f.a);
+  const change = await f.request(`/together/agreements/${agreementId}/request-change`, { method: "POST", user: f.b, body: { version: 1 } });
+  assert.equal(change.body.agreement.status, "draft");
+  const version = change.body.agreement.version;
+  assert.equal((await f.request("/together")).body.revisableFaceAgreements[0].id, agreementId);
+  const body = { agreementId, version, confirmed: true, title: "Plan", summary: "Talk after dinner", terms: ["Write down two chores"] };
+  assert.equal((await f.request("/together/agreements/draft", { method: "POST", body: { ...body, version: 1 } })).status, 409);
+  const revised = await f.request("/together/agreements/draft", { method: "POST", body });
+  assert.equal(revised.status, 201);
+  assert.equal(revised.body.agreement.id, agreementId);
+  assert.equal(revised.body.agreement.sourceCallId, id);
+  assert.equal(revised.body.agreement.version, version + 1);
+  assert.deepEqual(revised.body.agreement.approvedBy, []);
+  assert.deepEqual(revised.body.agreement.terms, body.terms);
+});
+
+test("face realtime uses the configured ASR in both modes and retains the default's VAD and language hints", async (t) => {
+  const sessions = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/hangup")) return new Response(null, { status: 204 });
+    sessions.push(JSON.parse(options.body.get("session")));
+    return new Response(SDP, { status: 201, headers: { location: "/v1/realtime/calls/rtc_test" } });
+  });
+  const previous = process.env.OPENAI_TRANSCRIBE_MODEL, mediator = createMediator({ apiKey: "test-key" });
+  t.after(() => { if (previous === undefined) delete process.env.OPENAI_TRANSCRIBE_MODEL; else process.env.OPENAI_TRANSCRIBE_MODEL = previous; });
+  process.env.OPENAI_TRANSCRIBE_MODEL = "gpt-4o-transcribe";
+  const args = { sdp: SDP, language: "es", includeProviderId: true };
+  assert.deepEqual(await mediator.createRealtimeSession({ ...args, transcriptionOnly: true }), { sdp: SDP, providerId: "rtc_test" });
+  await mediator.createRealtimeSession({ ...args, instructions: "Facilitate." });
+  delete process.env.OPENAI_TRANSCRIBE_MODEL;
+  await mediator.createRealtimeSession({ ...args, transcriptionOnly: true });
+  await mediator.endRealtimeById("rtc_test");
+  assert.deepEqual(sessions.map((session) => session.audio.input.transcription), [
+    { model: "gpt-4o-transcribe", language: "es" }, { model: "gpt-4o-transcribe", language: "es" }, { model: "gpt-live-transcribe", languages: ["es"] },
+  ]);
+  assert.deepEqual(sessions[1].output_modalities, ["audio"]);
+  assert.deepEqual(sessions[2].output_modalities, ["text"]);
+  assert.deepEqual([sessions[2].audio.input.turn_detection.type, sessions[2].audio.input.turn_detection.create_response], ["server_vad", false]);
+});
+
+test("undo reclaims an unfinished summary and discards the original in-flight result", async (t) => {
+  const first = Promise.withResolvers();
+  let attempts = 0;
+  const f = await fixture(t, { model: () => ++attempts === 1 ? first.promise : summary });
+  const { id } = (await f.start("same")).body.call;
+  await f.act(id, "say", f.a, { value: "Let's talk about chores." });
+  await f.act(id, "end", f.a);
+  for (let attempt = 0; attempt < 30 && !attempts; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(attempts, 1);
+  await f.act(id, "delete", f.b);
+  assert.equal((await f.act(id, "undo", f.b)).summarizing, true);
+  first.resolve({ ...summary, common: "Old result" });
+  for (let attempt = 0; attempt < 30 && !(await f.read(id, f.a)).summary; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((await f.read(id, f.a)).summary.common, summary.common);
+  assert.equal(attempts, 2);
+});
+
+test("face maintenance queries only due calls and fail-open keeps the agreement reminder", async (t) => {
+  const f = await fixture(t);
+  const { id } = (await f.start("same")).body.call;
+  await captionsAndEnd(f, id);
+  assert.deepEqual(await f.store.listFaceCallsForJob({ now: f.time() }), []);
+  const { agreementId } = await f.act(id, "agreement", f.a);
+  for (const user of [f.a, f.b]) await f.request(`/together/agreements/${agreementId}/approve`, { method: "POST", user, body: { version: 1 } });
+  f.advance(3 * DAY + 5000);
+  t.mock.method(f.store, "listFaceCallsForJob", async () => { throw new Error("temporary store error"); });
+  await f.reminders.runDue();
+  assert.equal((await f.timeline()).filter((line) => line.kind === "review").length, 1);
 });

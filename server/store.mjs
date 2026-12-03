@@ -518,6 +518,24 @@ export async function createFileStore(filePath, { foldBytes = 4 * 1024 * 1024 } 
     },
     async listRelationshipsForJob() { return Object.values(state().relationships).map((relationship) => ({ ...relationship })); },
     async listRecordsForJob(collection) { assertCollection(collection); return Object.values(state().relationshipGraph[collection]).map(copyEntry); },
+    async listFaceCallsForJob({ relationshipId, now }) {
+      const live = (call) => call.status === "ringing" || call.status === "active";
+      return Object.values(state().relationshipGraph.faceToFaceCalls).filter((call) => relationshipId
+        ? call.relationshipId === relationshipId && live(call)
+        : (live(call) && (call.status === "ringing" ? call.ringUntil : call.deadline) <= now)
+          || (call.deleteAt && call.deleteAt <= now && !call.purgedAt)).slice(0, relationshipId ? undefined : 100).map(copyEntry);
+    },
+    async updatePurgedFaceCall(id, relationshipId, now) {
+      const { faceToFaceCalls, memories } = state().relationshipGraph;
+      const current = faceToFaceCalls[id];
+      if (current?.relationshipId !== relationshipId || !current.deleteAt || current.deleteAt > now || current.purgedAt) return null;
+      const at = new Date(now).toISOString(), call = own(faceToFaceCalls, id), memoryId = `face-history:${id}`;
+      Object.assign(call, { rows: [], summary: null, purgedAt: now, version: call.version + 1, updatedAt: at });
+      const memory = memories[memoryId]?.relationshipId === relationshipId ? own(memories, memoryId) : null;
+      if (memory) { delete memory.evidence; Object.assign(memory, { text: "", deletedAt: at, updatedAt: at }); }
+      await persist();
+      return { call: copyEntry(call), memory: copyEntry(memory) };
+    },
     async relationshipSnapshotForUser(userId) {
       const relationshipId = state().memberships[userId]?.relationshipId;
       // Metering rows and archived Us history stay out of every snapshot; archives are read on demand by together-domain.

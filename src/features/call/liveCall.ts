@@ -2,7 +2,20 @@
 // Ourever delegates run on the server like typed ones, and their results are spoken back. Ported from 人脉's voice-call.js.
 export type CallState = "idle" | "connecting" | "connected" | "ending" | "ended";
 export type CaptionRow = { id: string; role: "user" | "agent"; text: string; start: number; end: number; conversationId?: string; messageId?: string };
-type ProviderEvent = { type: string; item_id?: string; transcript?: string; event_id?: string; delta?: string; start_ms?: number; end_ms?: number; delegation?: { id?: string; target?: string } };
+type ProviderEvent = { type: string; item_id?: string; transcript?: string; event_id?: string; delta?: string; start_ms?: number; end_ms?: number; delegation?: { id?: string; target?: string }; error?: { code?: string | null; type?: string; event_id?: string | null } };
+const FATAL_REALTIME_ERRORS = new Set([
+  "session_closed", "session_expired", "session_timeout", "session_not_found", "session_invalidated",
+  "authentication_error", "invalid_api_key", "invalid_auth", "invalid_authentication", "unauthorized",
+  "insufficient_quota", "quota_exceeded", "credit_balance_exhausted", "billing_hard_limit_reached",
+]);
+
+export function fatalRealtimeError(event: ProviderEvent) {
+  const { code, type } = event.error || {};
+  const fatal = [code, type].find((value) => value && FATAL_REALTIME_ERRORS.has(value));
+  // Only log the protocol code. Messages may include user content or provider account details.
+  console.warn("Realtime voice event", event.type, /^[a-z_]{1,64}$/.test(code || "") ? code : "unknown");
+  return fatal || null;
+}
 type Options = {
   reviewed?: boolean; language?: string;
   start: (body: { sdp: string; requestId: string }) => Promise<{ id: string; sdp: string; secondsLeft: number }>;
@@ -56,9 +69,13 @@ export class LiveCall {
   private speakers = new Map<string, string>();
   private responding = false;
   private needsResponse = false;
+  private responseRequest = "";
   constructor(private options: Options) { this.audio.autoplay = true; this.audio.setAttribute("playsinline", ""); }
   private update(state: CallState, detail = "") { this.state = state; this.options.onState(state, detail); }
-  private send(event: object) { if (this.channel?.readyState === "open") this.channel.send(JSON.stringify(event)); }
+  private send(event: object) {
+    if (this.channel?.readyState !== "open") return false;
+    try { this.channel.send(JSON.stringify(event)); return true; } catch { return false; }
+  }
   private later(ms: number, run: () => void) { this.timers.push(window.setTimeout(run, ms)); }
 
   async start() {
@@ -101,6 +118,16 @@ export class LiveCall {
   private event(event: ProviderEvent) {
     if (event.type === "session.closed") { this.resolveClosed?.(); if (!this.closed) void this.end("ended"); return; }
     if (this.closed) return;
+    if (event.type === "error" || event.type === "conversation.item.input_audio_transcription.failed") {
+      const fatal = fatalRealtimeError(event);
+      if (fatal) void this.end(fatal);
+      else if (event.error?.event_id === this.responseRequest && event.error?.code !== "conversation_already_has_active_response") {
+        this.responding = false; this.responseRequest = ""; this.options.onTask(0);
+        this.faceRespond();
+      }
+      if (event.item_id) this.speakers.delete(event.item_id);
+      return;
+    }
     if (this.options.face) {
       const id = event.item_id;
       if (event.type === "input_audio_buffer.speech_started" && id) {
@@ -117,18 +144,15 @@ export class LiveCall {
         }
       }
       if (event.type === "response.output_audio_transcript.done" && id && event.transcript?.trim()) this.options.face.caption(id, null, event.transcript);
-      if (event.type === "response.done") { this.responding = false; this.options.onTask(0); this.faceRespond(); }
-      if (event.type === "error" || event.type === "conversation.item.input_audio_transcription.failed") void this.end("connection_lost");
+      if (event.type === "response.done") { this.responding = false; this.responseRequest = ""; this.options.onTask(0); this.faceRespond(); }
       return;
     }
     if (this.options.reviewed) {
-      if (event.type === "error" || event.type === "conversation.item.input_audio_transcription.failed") { void this.end("connection_lost"); return; }
       if (event.type === "conversation.item.input_audio_transcription.completed" && event.item_id && event.transcript?.trim()) this.reviewTurn(event.item_id, event.transcript.trim());
       return;
     }
     if (event.type === "session.started") this.update("connected");
     if (this.transcript.add(event)) this.options.onCaptions(this.transcript.rows());
-    if (event.type === "error") { void this.end("connection_lost"); return; }
     const id = event.delegation?.id;
     if (event.type !== "session.delegation.created" || event.delegation?.target !== "client" || !id || this.delegations.has(id)) return;
     this.delegations.add(id); this.pending += 1; this.options.onTask(this.pending);
@@ -147,17 +171,19 @@ export class LiveCall {
   }
 
   faceText(speaker: string, text: string, audioItem?: string) {
-    if (!this.options.face || this.channel?.readyState !== "open") return;
+    if (!this.options.face || this.channel?.readyState !== "open") return false;
     if (audioItem) this.send({ type: "conversation.item.delete", item_id: audioItem });
-    this.send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text: `[${this.options.face.label(speaker)}] ${text}` }] } });
+    if (!this.send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text: `[${this.options.face.label(speaker)}] ${text}` }] } })) return false;
     this.needsResponse = true;
     this.faceRespond();
+    return true;
   }
   private faceRespond() {
     if (!this.needsResponse || this.responding) return;
-    this.needsResponse = false; this.responding = true;
+    const eventId = crypto.randomUUID();
+    if (!this.send({ type: "response.create", event_id: eventId })) return;
+    this.needsResponse = false; this.responding = true; this.responseRequest = eventId;
     this.options.onTask(1);
-    this.send({ type: "response.create" });
   }
 
   // The native app receives only microphone transcripts over WebRTC. Only an accepted server reply is displayed or spoken.

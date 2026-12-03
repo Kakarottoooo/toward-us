@@ -5,7 +5,7 @@ import { requireAiPermission } from "./ai-permission.mjs";
 import { createRelationshipRecord } from "./relationship-domain.mjs";
 import { draftAgreementFromTogether, togetherI18n } from "./together-domain.mjs";
 import { facilitatorInstructions } from "./voice-call.mjs";
-import { CALL_TIME, DAILY_TIME, DAY, FACE_CALLS, RING_TIME, UNDO_TIME, emitFace, endFace, faceContext, faceExpired, faceInviteOutcome, faceLive, faceTitle, hasPair, invitationWords, namedFaceRows, ownsFace, projectFace, saveFace, saveFaceSummary } from "./face2face-records.mjs";
+import { CALL_TIME, DAILY_TIME, DAY, FACE_CALLS, RING_TIME, UNDO_TIME, emitFace, endFace, faceContext, faceExpired, faceInviteOutcome, faceLive, faceSummaryDue, faceTitle, hasPair, invitationWords, namedFaceRows, ownsFace, projectFace, saveFace, saveFaceSummary } from "./face2face-records.mjs";
 
 const ID = /^[A-Za-z0-9_-]{1,100}$/;
 const roomKey = (ctx) => `relationship:${ctx.relationship.id}`;
@@ -24,17 +24,20 @@ export function faceTurn({ language, sharedContext, transcript }) {
   };
 }
 
-export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell = () => {}, notify = async () => {}, clock = Date.now }) {
+export function createFaceToFaceRouter({ store, mediator, voiceCalls, emit = () => {}, tell = () => {}, notify = async () => {}, clock = Date.now }) {
   const router = express.Router();
   const timers = new Map(), generating = new Map(), signals = new Map();
-  const emitResult = (result) => {
-    emitFace(result, emit);
-    const { call } = result;
+  router.finish = (call) => {
     if (!faceLive(call)) {
       clearTimeout(timers.get(call.id)); timers.delete(call.id);
       generating.get(call.id)?.abort(); signals.delete(call.id);
     }
-    if (call.summaryState === "pending") void summarize(call).catch(() => {});
+    if (faceSummaryDue(call, clock())) void summarize(call).catch(() => {});
+    if (!faceLive(call) || call.pausedUntil > clock()) return voiceCalls.stopFaceRealtime({ faceCallId: call.id });
+  };
+  const emitResult = (result) => {
+    emitFace(result, emit);
+    return router.finish(result.call);
   };
   const member = async (db, userId, id = null) => {
     const ctx = await db.getRelationshipContext(userId);
@@ -54,7 +57,7 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
   const recover = async (call, userId) => {
     if (!faceExpired(call, clock())) return call;
     const result = await transact(userId, call.id, async (tx, current) => faceExpired(current, clock()) ? endFace(tx, current, { now: clock() }) : { call: current });
-    emitResult(result);
+    await emitResult(result);
     return result.call;
   };
   const alarm = (call) => {
@@ -75,7 +78,7 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
   async function summarize(finished) {
     const userId = finished.ownerUserId;
     const claim = clock() + 60_000;
-    const call = await transact(userId, finished.id, (tx, current) => current.summaryState === "pending" && !current.deleteAt ?
+    const call = await transact(userId, finished.id, (tx, current) => faceSummaryDue(current, clock()) ?
       saveFace(tx, current, (draft) => { draft.summaryState = claim; }) : null);
     if (!call) return;
     let summary = null;
@@ -92,12 +95,10 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
         common: clean(result.common, 600), nextStep: clean(result.nextStep, 500),
       };
     } catch { /* Keep named captions available if the summary fails. */ }
-    const final = await transact(userId, call.id, (tx, current) => current.summaryState === claim && !current.deleteAt ?
+    const final = await transact(userId, call.id, (tx, current) => current.summaryState === claim && current.version === call.version && !current.deleteAt ?
       saveFaceSummary(tx, current, summary, clock()) : { call: current });
     emitResult(final);
   }
-  router.finish = (call) => { if (call.summaryState === "pending") void summarize(call).catch(() => {}); };
-
   router.use("/face-to-face", (req, res, next) => req.auth ? next() : res.status(401).json({ code: "sign_in_required" }));
 
   router.get("/face-to-face", async (req, res) => {
@@ -113,7 +114,7 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
     const userId = req.auth.user.id;
     const { call } = await member(store, userId, req.params.id);
     const current = await recover(call, userId);
-    router.finish(current);
+    await router.finish(current);
     res.json(present(current, userId));
   });
 
@@ -147,7 +148,7 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
       await tx.createRelationshipRecord(FACE_CALLS, record);
       return { call: record, created: true, expired };
     });
-    if (result.expired) emitResult(result.expired);
+    if (result.expired) await emitResult(result.expired);
     if (result.created) {
       emitResult(result); alarm(result.call);
       if (mode === "two") void Promise.resolve(notify(other(result.call, userId), { body: togetherI18n((lang) => invitationWords(lang, result.call.names[userId], "ringing")), url: "/?channel=us", tag: `face-${result.call.relationshipId}` })).catch(() => {});
@@ -179,6 +180,7 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
           draft.deleteAt = undo ? null : now + UNDO_TIME;
           draft.deletedBy = undo ? null : userId;
           if (!undo && typeof draft.summaryState === "number") draft.summaryState = "failed";
+          if (undo && !draft.summary && draft.rows.some((row) => row.speakerId)) draft.summaryState = "pending";
         }), memory };
       }
       if (action === "agreement" && call.status === "ended" && !call.deleteAt && call.summary?.nextStep) {
@@ -217,9 +219,10 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
         draft.pending = turn;
       }), turn };
     });
-    emitResult(result);
-    if (["join", "pause", "resume"].includes(action)) alarm(result.call);
     if (action === "pause") generating.get(id)?.abort();
+    await emitResult(result);
+    if (action === "same" && result.call.mode === "same") await voiceCalls.stopFaceRealtime({ faceCallId: id, mode: "two" });
+    if (["join", "pause", "resume"].includes(action)) alarm(result.call);
     if (!result.turn) return res.json(present(result.call, userId));
 
     const controller = new AbortController();
@@ -241,7 +244,7 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
         Object.assign(draft, { pending: null, aiError, pauseSuggested: reply?.suggestPause === true });
       }) };
     });
-    emitResult(final);
+    await emitResult(final);
     res.json(present(final.call, userId));
   });
 
@@ -267,18 +270,15 @@ export function createFaceToFaceRouter({ store, mediator, emit = () => {}, tell 
 
   router.post("/face-to-face/:id/realtime", express.text({ type: "application/sdp", limit: "64kb" }), async (req, res) => {
     const userId = req.auth.user.id;
-    const { call } = await member(store, userId, req.params.id);
-    if (call.status !== "active" || call.mode !== "two" || faceExpired(call, clock()) || call.pausedUntil > clock()) throw error(409, "face_paused");
-    const sdp = req.body, language = call.language;
+    const sdp = req.body;
     if (typeof sdp !== "string" || !sdp.startsWith("v=0")) throw error(400, "face_invalid");
-    for (const id of call.memberIds) await requireAiPermission(store, id, language);
-    const answer = await asAiUser({ userId, language }, () => mediator.createRealtimeSession({ sdp, language, transcriptionOnly: true, consentUserIds: call.memberIds, safetyIdentifier: createHash("sha256").update(userId).digest("hex") }));
+    const { sdp: answer } = await voiceCalls.startFaceRealtime({ faceCallId: req.params.id, userId, mode: "two", sdp, requestId: createHash("sha256").update(sdp).digest("hex") });
     res.type("application/sdp").send(answer);
   });
 
   router.use((error, _req, res, next) => {
     if (!error.statusCode) return next(error);
-    const code = error.cost ? "voice_daily_limit" : error.code || "face_unavailable";
+    const code = error.cost ? "voice_daily_limit" : error.code || (/^voice_/.test(error.message) ? error.message : "face_unavailable");
     res.status(error.statusCode).json({ code, error: code });
   });
   return router;

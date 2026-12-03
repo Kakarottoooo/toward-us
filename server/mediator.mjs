@@ -130,6 +130,7 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
   const route = (feature) => usesCheaperModel(feature) ? { client: cheap, model: cheapModel } : { client, model };
 
   return {
+    endRealtimeById: stopRealtime,
     async endRealtimeFor(userId) { await Promise.all([...realtimeCalls].filter(([, members]) => members.includes(userId)).map(([id]) => stopRealtime(id))); },
     aiReady: Boolean(client),
     model: cli ? cli.model : model,
@@ -426,16 +427,22 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
         segments: Array.isArray(result.segments) ? result.segments : [],
       };
     },
-    async createRealtimeSession({ sdp, language = "zh", safetyIdentifier, transcriptionOnly = false, instructions, consentUserIds }) {
+    async createRealtimeSession({ sdp, language = "zh", safetyIdentifier, transcriptionOnly = false, instructions, consentUserIds, includeProviderId = false }) {
       if (!apiKey) {
         const error = new Error(localText(language, "实时语音需要配置 OPENAI_API_KEY。", "Live voice needs OPENAI_API_KEY to be configured.", "La voz en vivo necesita que se configure OPENAI_API_KEY."));
         error.statusCode = 503;
         throw error;
       }
+      const model = process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-live-transcribe";
+      const lang = ["en", "es"].includes(language) ? language : "zh";
+      const liveTranscription = model === "gpt-live-transcribe";
+      const transcription = { model, ...(liveTranscription ? { languages: [lang] } : { language: lang }) };
       const form = new FormData();
       form.set("sdp", sdp);
-      form.set("session", JSON.stringify(transcriptionOnly ? {
-        type: "transcription", audio: { input: { transcription: { model: "gpt-4o-mini-transcribe", language }, turn_detection: { type: "server_vad", silence_duration_ms: 700 } } },
+      // GPT-Live-Transcribe's dedicated transcription sessions require explicit commits. The conversational
+      // session gives us server VAD and can be used for captions alone with create_response disabled.
+      form.set("session", JSON.stringify(transcriptionOnly && !liveTranscription ? {
+        type: "transcription", audio: { input: { transcription, turn_detection: { type: "server_vad", silence_duration_ms: 700 } } },
       } : {
         type: "realtime",
         model: process.env.OPENAI_REALTIME_MODEL || "gpt-realtime",
@@ -444,7 +451,7 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
         audio: {
           input: {
             noise_reduction: { type: "far_field" },
-            transcription: { model: instructions ? "gpt-4o-mini-transcribe" : process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-live-transcribe", language: language === "es" ? "es" : language === "en" ? "en" : "zh" },
+            transcription,
             turn_detection: { type: "server_vad", threshold: 0.5, prefix_padding_ms: 300, silence_duration_ms: 700, create_response: false, interrupt_response: Boolean(instructions) },
           },
         },
@@ -453,6 +460,7 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
         method: "POST",
         headers: { Authorization: `Bearer ${apiKey}`, ...(safetyIdentifier ? { "OpenAI-Safety-Identifier": safetyIdentifier } : {}) },
         body: form,
+        signal: AbortSignal.timeout(30_000),
       });
       const answer = await response.text();
       if (!response.ok) {
@@ -461,13 +469,15 @@ export function createMediator({ apiKey = process.env.OPENAI_API_KEY, model = pr
         throw error;
       }
       const id = response.headers.get("location")?.split("/").at(-1), owner = currentAiUser()?.userId;
-      if (owner && /^[A-Za-z0-9_-]{1,160}$/.test(id || "")) {
+      const validId = /^[A-Za-z0-9_-]{1,160}$/.test(id || "");
+      if (includeProviderId && !validId) throw Object.assign(new Error("voice_connection_uncertain"), { statusCode: 502, code: "voice_connection_uncertain" });
+      if (owner && validId) {
         realtimeCalls.set(id, consentUserIds || [owner]);
         setTimeout(() => realtimeCalls.delete(id), 65 * 60_000).unref();
         try { await Promise.all((consentUserIds || [owner]).map((userId) => checkCurrentAiPermission(userId))); }
         catch (error) { await stopRealtime(id).catch(() => {}); throw error; }
       }
-      return answer;
+      return includeProviderId ? { sdp: answer, providerId: id } : answer;
     },
   };
 }

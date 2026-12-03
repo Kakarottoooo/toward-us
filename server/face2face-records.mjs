@@ -8,6 +8,8 @@ export const DAILY_TIME = 90 * 60_000;
 export const RING_TIME = 60_000;
 export const UNDO_TIME = 8_000;
 export const faceLive = (call) => ["ringing", "active"].includes(call?.status);
+export const faceSummaryDue = (call, now) => call.status === "ended" && !call.deleteAt && !call.summary
+  && (call.summaryState === "pending" || (typeof call.summaryState === "number" && call.summaryState <= now));
 export const hasPair = (context) => context?.relationship.status === "active" && context.members.length === 2;
 export const ownsFace = (call, context, userId) => call?.relationshipId === context?.relationship?.id && call?.memberIds?.includes(userId) && context.members.some((member) => member.userId === userId);
 const say = (lang, zh, en, es) => ({ zh, en, es })[lang];
@@ -24,8 +26,8 @@ export function projectFace(call, userId, now) {
     speakingIds: live ? Object.entries(call.speaking || {}).filter(([, until]) => until > now).map(([id]) => id) : [],
     rows: visible ? call.rows : [], working: live && call.pending?.until > now, aiError: live ? call.aiError : null,
     pauseSuggested: live && call.pauseSuggested, summary: ended ? call.summary : null,
-    summarizing: ended && !call.summary && (call.summaryState === "pending" || call.summaryState > now),
-    summaryFailed: ended && !call.summary && !["pending", "done"].includes(call.summaryState) && !(call.summaryState > now),
+    summarizing: ended && !call.summary && (faceSummaryDue(call, now) || call.summaryState > now),
+    summaryFailed: ended && call.summaryState === "failed",
     agreementId: visible ? call.agreementId : null,
   };
 }
@@ -52,12 +54,12 @@ export async function faceInviteOutcome(tx, call, status) {
   return appendTogetherMessage(tx, { relationshipId: call.relationshipId, userId: call.ownerUserId, source: "voice", kind: "text", text: i18n[call.language], i18n, noAi: true, handle: `face:${call.id}:invite` });
 }
 
-export async function endFace(tx, call, { now, actor = null } = {}) {
+export async function endFace(tx, call, { now, actor = null, summarize = true } = {}) {
   if (!faceLive(call)) return { call };
   const status = call.status === "ringing" ? (actor ? "canceled" : "missed") : "ended";
   const record = await saveFace(tx, call, (draft) => Object.assign(draft, {
     status, endedAt: now, endedBy: actor, pending: null, speaking: {}, pausedUntil: null,
-    summaryState: status === "ended" && call.rows.some((row) => row.speakerId) ? "pending" : "done",
+    summaryState: summarize && status === "ended" && call.rows.some((row) => row.speakerId) ? "pending" : "done",
   }));
   if (status !== "ended") return { call: record, conversation: (await faceInviteOutcome(tx, record, status)).conversation };
   const i18n = togetherI18n(faceTitle);
@@ -66,8 +68,10 @@ export async function endFace(tx, call, { now, actor = null } = {}) {
 }
 
 export async function saveFaceSummary(tx, call, summary, now) {
-  const updated = await saveFace(tx, call, (draft) => Object.assign(draft, { summary, summaryState: summary ? "done" : "failed" }));
-  const text = [...Object.entries(summary?.needs || {}).map(([id, need]) => `${call.names[id]} · ${need}`), summary?.common, summary?.nextStep].filter(Boolean).join("\n") || faceTitle(call.language);
+  const needs = Object.entries(summary?.needs || {}).filter(([, need]) => need?.trim()).map(([id, need]) => `${call.names[id]} · ${need}`);
+  const text = [...needs, summary?.common, summary?.nextStep].filter((line) => line?.trim()).join("\n");
+  const updated = await saveFace(tx, call, (draft) => Object.assign(draft, { summary: text ? summary : null, summaryState: summary ? "done" : "failed" }));
+  if (!text) return { call: updated };
   const memory = createRelationshipRecord({
     relationshipId: call.relationshipId, userId: call.ownerUserId, visibility: "shared", aiAccessScope: "joint", approvalPolicy: "both",
     kind: "profile", category: "history", subjectUserId: null, memberUserIds: call.memberIds,
@@ -83,22 +87,23 @@ export function faceExpired(call, now) {
   return (call.status === "ringing" && call.ringUntil <= now) || (call.status === "active" && call.deadline <= now);
 }
 
+export async function endFaceCallsForPair(tx, relationshipId, now) {
+  const ended = [];
+  for (const call of await tx.listFaceCallsForJob({ relationshipId })) ended.push((await endFace(tx, call, { now, summarize: false })).call);
+  return ended;
+}
+
 export async function tickFaceCalls({ store, now, emit = () => {}, onEnd }) {
-  const due = (call) => faceExpired(call, now) || (call.deleteAt && call.deleteAt <= now && !call.purgedAt);
-  for (const entry of (await store.listRecordsForJob(FACE_CALLS)).filter(due).slice(0, 100)) {
+  for (const entry of await store.listFaceCallsForJob({ now })) {
     try {
       const result = await store.transaction(`relationship:${entry.relationshipId}`, async (tx) => {
+        if (entry.deleteAt) return tx.updatePurgedFaceCall(entry.id, entry.relationshipId, now);
         const userId = entry.ownerUserId;
         const ctx = await tx.getRelationshipContext(userId);
         const call = await tx.getRelationshipRecordForUser(FACE_CALLS, entry.id, userId);
-        if (!hasPair(ctx) || !ownsFace(call, ctx, userId) || !due(call)) return null;
-        if (faceExpired(call, now)) return endFace(tx, call, { now });
-        const memory = await tx.getRelationshipRecordForUser("memories", `face-history:${call.id}`, userId) &&
-          await tx.updateRelationshipRecordForUser("memories", `face-history:${call.id}`, userId, (draft) => { delete draft.evidence; draft.text = ""; draft.deletedAt = new Date(now).toISOString(); });
-        const updated = await saveFace(tx, call, (draft) => Object.assign(draft, { rows: [], summary: null, purgedAt: now }));
-        return { call: updated, memory };
+        return hasPair(ctx) && ownsFace(call, ctx, userId) && faceExpired(call, now) ? endFace(tx, call, { now }) : null;
       });
-      if (result) { emitFace(result, emit); onEnd?.(result.call); }
+      if (result) { emitFace(result, emit); await onEnd?.(result.call); }
     } catch (error) { console.error("Talk It Through scheduled update failed", error?.code || "error"); }
   }
 }

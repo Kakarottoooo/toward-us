@@ -615,7 +615,7 @@ function withoutDraftCitations(draft, strip = (text) => citedReply(text).reply) 
 
 /** Light agreement path (decision #11): no shareable summaries required, but both principals must still approve the same
  * version. `values` lets a member edit the Agent's draft before sending it for approval. */
-export async function draftAgreementFromTogether(tx, { relationshipId, userId, values = null, source = "app", language = null, sourceCallId = null }) {
+export async function draftAgreementFromTogether(tx, { relationshipId, userId, values = null, source = "app", language = null, sourceCallId = null, revision = null }) {
   const { conversation } = await ensureTogetherConversation(tx, { relationshipId, userId });
   const agreements = (await tx.listRelationshipRecordsForUser("agreements", userId)).filter((item) => item.relationshipId === relationshipId && !item.archivedAt && !item.withdrawnAt);
   if (agreements.some((item) => item.status === "awaiting_approvals")) throw decisionError(409, "one_pending_agreement");
@@ -623,7 +623,10 @@ export async function draftAgreementFromTogether(tx, { relationshipId, userId, v
   if (!values && !conversation.draftAgreement) throw decisionError(409, "together_draft_required");
   const fields = agreementValues(values || withoutDraftCitations(conversation.draftAgreement));
   // A change request moves the agreement back to "draft"; revising it keeps one history and bumps the version both must approve.
-  const revisable = own.filter((item) => item.status === "draft" && (item.sourceCallId || null) === sourceCallId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  const drafts = own.filter((item) => item.status === "draft");
+  const revisable = revision ? drafts.find((item) => item.id === revision.id)
+    : drafts.filter((item) => (item.sourceCallId || null) === sourceCallId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  if (revision && (!revisable || revisable.version !== revision.version || !values || values.confirmed !== true)) throw decisionError(409, "draft_changed");
   let agreement;
   if (revisable) {
     agreement = await tx.updateRelationshipRecordForUser("agreements", revisable.id, userId, (draft) => { Object.assign(draft, fields); draft.status = "awaiting_approvals"; draft.effectiveAt = null; draft.approvedBy = []; draft.proposedBy = userId; draft.version += 1; });
@@ -633,7 +636,7 @@ export async function draftAgreementFromTogether(tx, { relationshipId, userId, v
     await tx.createRelationshipRecord("agreements", agreement);
   }
   await audit(tx, agreement, userId, "agreement.together_drafted");
-  if (!sourceCallId) await tx.updateRelationshipRecordForUser("togetherConversations", conversation.id, userId, (draft) => { draft.draftAgreement = null; draft.version += 1; });
+  if (!sourceCallId && !revision) await tx.updateRelationshipRecordForUser("togetherConversations", conversation.id, userId, (draft) => { draft.draftAgreement = null; draft.version += 1; });
   await announceAgreement(tx, { agreement, userId, language, source });
   return agreement;
 }

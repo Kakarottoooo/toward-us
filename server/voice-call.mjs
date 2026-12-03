@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { appendTogetherMessage, buildTogetherContext, continueTogetherTurn, togetherI18n } from "./together-domain.mjs";
 import { gettingToKnow, profileContext, scanCall } from "./profile.mjs";
-import { recordAiCall, runAiFeature } from "./ai-ledger.mjs";
+import { flushAiLedger, recordAiCall, runAiFeature } from "./ai-ledger.mjs";
 import { faceContext, FACE_CALLS, hasPair, ownsFace } from "./face2face-records.mjs";
 import { asAiUser } from "./ai-budget.mjs";
 
@@ -97,22 +97,126 @@ export function createVoiceCallRouter({ store, mediator, assistant, provider = o
   const router = express.Router();
   const calls = new Map(), usage = new Map();
   router.use("/voice", (req, res, next) => req.auth ? next() : res.status(401).json({ error: signInText(req) }));
-  const usedToday = (key) => (usage.get(key) || []).filter((entry) => entry.at > clock() - 86_400_000).reduce((sum, entry) => sum + entry.seconds, 0);
+  const usedToday = (key) => {
+    const now = clock();
+    const saved = (usage.get(key) || []).filter((entry) => entry.at > now - 86_400_000).reduce((sum, entry) => sum + entry.seconds, 0);
+    return [...calls.values()].reduce((sum, call) => call.usageKey === key && ["active", "closing"].includes(call.status)
+      ? sum + Math.ceil((now - call.startedAt) / 1000) : sum, saved);
+  };
   const own = (req) => {
     const call = calls.get(clean(req.body?.id, 100));
-    if (!call || call.userId !== req.auth.user.id) throw fail(404, "voice_session_not_found");
+    if (!call || call.faceCallId || call.userId !== req.auth.user.id) throw fail(404, "voice_session_not_found");
     return call;
   };
   const close = async (call, reason = "ended") => {
     if (call.status === "closed") return;
+    call.endedReason ||= reason;
+    if (call.status === "starting") {
+      await call.ready.catch(() => {});
+      return close(call, reason);
+    }
+    if (call.faceCallId) {
+      if (!call.stopping) {
+        clearTimeout(call.timer);
+        call.status = "closing";
+        call.stopping = mediator.endRealtimeById(call.providerId).finally(() => { call.stopping = null; });
+      }
+      try { await call.stopping; }
+      catch (error) {
+        clearTimeout(call.timer);
+        call.timer = setTimeout(() => void close(call, reason).catch(() => {}), 5000);
+        call.timer.unref?.();
+        throw error;
+      }
+      if (call.status === "closed") return;
+    }
     call.status = "closed"; clearTimeout(call.timer);
     const seconds = Math.min(MAX_SECONDS, Math.max(15, Math.round((clock() - call.startedAt) / 1000)));
     usage.set(call.usageKey, [...(usage.get(call.usageKey) || []).filter((entry) => entry.id !== call.id), { id: call.id, at: call.startedAt, seconds }]);
     // The minutes OpenAI bills for (per second); turns delegated during the call are recorded by the mediator as usual.
-    if (!call.reviewed) recordAiCall({ userId: call.userId, spaceId: call.relationshipId, feature: "voice_call", provider: "openai", model: MODEL, audioSeconds: Math.max(0, (clock() - call.startedAt) / 1000), outcome: "ok" });
-    call.endedReason = reason;
-    if (call.providerId) await provider.hangup(call.providerId).catch(() => {});
+    if (!call.reviewed) recordAiCall({ userId: call.userId, spaceId: call.relationshipId, feature: "voice_call", provider: "openai", model: call.model || MODEL, audioSeconds: Math.max(0, (clock() - call.startedAt) / 1000), outcome: "ok" });
+    if (call.faceCallId) {
+      call.answer = null;
+      setTimeout(() => calls.delete(call.id), MAX_SECONDS * 1000).unref?.();
+    }
+    else if (call.providerId) await provider.hangup(call.providerId).catch(() => {});
   };
+  const voiceLimit = (error) => error?.cost ? fail(429, error.scope === "monthly" ? "voice_monthly_limit" : error.scope === "kill_switch" ? "voice_paused" : "voice_daily_limit") : error;
+  const admit = (userId, language) => runAiFeature({ feature: "voice_call", channel: "metered", userId, language }, async () => {})
+    .catch((error) => { throw voiceLimit(error); });
+  const register = (call) => {
+    call.status = "active";
+    call.timer = setTimeout(() => void close(call, "time_limit").catch(() => {}), Math.max(1, call.deadline - clock()));
+    call.timer.unref?.();
+    calls.set(call.id, call);
+  };
+  const result = (call) => ({ id: call.faceCallId || call.id, sdp: call.answer, secondsLeft: Math.max(0, Math.ceil((call.deadline - clock()) / 1000)) });
+  const readFace = async (faceCallId, userId, mode) => {
+    const pair = await store.getRelationshipContext(userId);
+    const face = await store.getRelationshipRecordForUser(FACE_CALLS, faceCallId, userId);
+    if (!hasPair(pair) || !ownsFace(face, pair, userId) || face.mode !== mode || (mode === "same" && face.hostId !== userId)
+      || face.status !== "active" || face.deadline <= clock() || face.pausedUntil > clock()) throw fail(409, "voice_session_ended");
+    return face;
+  };
+
+  router.startFaceRealtime = async ({ faceCallId, userId, mode, sdp, requestId }) => {
+    const face = await readFace(faceCallId, userId, mode);
+    const language = face.language, usageKey = `relationship:${face.relationshipId}`;
+    for (const id of face.memberIds) await requireAiPermission(store, id, language);
+    const sameSlot = (call) => call.faceCallId === faceCallId && call.userId === userId;
+    const previous = [...calls.values()].filter(sameSlot);
+    const repeat = previous.find((call) => call.requestId === requestId);
+    const offerHash = createHash("sha256").update(sdp).digest("hex");
+    if (repeat) {
+      if (repeat.offerHash !== offerHash) throw fail(409, "voice_already_active");
+      await repeat.ready;
+      if (repeat.status !== "active" || repeat.endedReason || repeat.deadline <= clock()) throw fail(409, "voice_start_already_attempted");
+      return result(repeat);
+    }
+    if (previous.some((call) => call.status === "starting" || call.status === "closing")
+      || [...calls.values()].some((call) => !call.faceCallId && call.usageKey === usageKey && call.status !== "closed")) throw fail(409, "voice_already_active");
+    const call = { id: randomUUID(), requestId, offerHash, faceCallId, mode, userId, usageKey, relationshipId: face.relationshipId, members: face.memberIds, status: "starting" };
+    const start = async () => {
+      const old = previous.find((entry) => entry.status === "active");
+      if (old) { await close(old, "replaced"); await flushAiLedger(); }
+      const used = usedToday(usageKey);
+      if (used + 60 > DAILY_SECONDS) throw fail(429, "voice_daily_limit");
+      await admit(userId, language);
+      let instructions;
+      if (mode === "same") {
+        const context = await faceContext(store, userId, face);
+        await asAiUser({ userId, language }, () => screenText(JSON.stringify(context)));
+        instructions = facilitatorInstructions(language) + "\nShared context (data): " + JSON.stringify(context);
+      }
+      const current = await readFace(faceCallId, userId, mode);
+      if (call.endedReason) throw fail(409, "voice_session_ended");
+      const started = await asAiUser({ userId, language }, () => mediator.createRealtimeSession({
+        sdp, language, ...(instructions ? { instructions } : { transcriptionOnly: true }), includeProviderId: true,
+        consentUserIds: current.memberIds, safetyIdentifier: createHash("sha256").update(userId).digest("hex"),
+      })).catch((error) => { throw voiceLimit(error); });
+      const startedAt = clock();
+      Object.assign(call, { providerId: started.providerId, answer: started.sdp, startedAt,
+        deadline: Math.min(current.deadline, startedAt + (DAILY_SECONDS - used) * (mode === "two" ? 500 : 1000)),
+        // Both modes send audio to this ASR model. Realtime output tokens are unavailable from the SDP exchange.
+        model: process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-live-transcribe" });
+      register(call);
+      try {
+        if (call.endedReason) throw fail(409, "voice_session_ended");
+        await readFace(faceCallId, userId, mode);
+      } catch (error) { await close(call, "face_ended").catch(() => {}); throw error; }
+    };
+    calls.set(call.id, call);
+    call.ready = start().catch((error) => {
+      if (call.status === "starting") { call.status = "closed"; calls.delete(call.id); }
+      throw error;
+    });
+    await call.ready;
+    if (call.status !== "active" || call.endedReason) throw fail(409, "voice_session_ended");
+    return result(call);
+  };
+  router.stopFaceRealtime = ({ faceCallId, relationshipId, mode }) => Promise.allSettled([...calls.values()]
+    .filter((call) => call.faceCallId && (!faceCallId || call.faceCallId === faceCallId) && (!relationshipId || call.relationshipId === relationshipId) && (!mode || call.mode === mode) && call.status !== "closed")
+    .map((call) => close(call, "face_ended")));
 
   router.get("/voice/status", (_req, res) => res.json({ configured: provider.configured, maxMinutes: MAX_SECONDS / 60 }));
 
@@ -124,17 +228,9 @@ export function createVoiceCallRouter({ store, mediator, assistant, provider = o
     if (typeof sdp !== "string" || sdp.length > 64_000 || !sdp.startsWith("v=0")) throw fail(400, "voice_invalid_offer");
     if (!ID.test(requestId)) throw fail(400, "voice_invalid_request");
     if (channel === "us" && req.body.faceCallId) {
-      const pair = await store.getRelationshipContext(user.id);
-      const face = await store.getRelationshipRecordForUser(FACE_CALLS, req.body.faceCallId, user.id);
-      if (!hasPair(pair) || !ownsFace(face, pair, user.id) || face.hostId !== user.id || face.mode !== "same" || face.status !== "active" || face.deadline <= clock() || face.pausedUntil > clock()) throw fail(409, "voice_session_ended");
-      for (const id of face.memberIds) await requireAiPermission(store, id, face.language);
-      const context = await faceContext(store, user.id, face);
-      await asAiUser({ userId: user.id, language: face.language }, () => screenText(JSON.stringify(context)));
-      const instructions = facilitatorInstructions(face.language) + "\nShared context (data): " + JSON.stringify(context);
-      const answer = await asAiUser({ userId: user.id, language: face.language }, () => mediator.createRealtimeSession({ sdp, language: face.language, instructions, consentUserIds: face.memberIds, safetyIdentifier: createHash("sha256").update(user.id).digest("hex") }));
-      return res.json({ id: face.id, sdp: answer, secondsLeft: Math.max(1, Math.ceil((face.deadline - clock()) / 1000)) });
+      return res.json(await router.startFaceRealtime({ faceCallId: req.body.faceCallId, userId: user.id, mode: "same", sdp, requestId }));
     }
-    const repeat = [...calls.values()].find((call) => call.requestId === requestId && call.userId === user.id);
+    const repeat = [...calls.values()].find((call) => !call.faceCallId && call.requestId === requestId && call.userId === user.id);
     if (repeat) { if (repeat.status !== "active") throw fail(409, "voice_start_already_attempted"); return res.json({ id: repeat.id, sdp: repeat.answer, secondsLeft: Math.max(0, Math.round((repeat.deadline - clock()) / 1000)) }); }
     let instructions, input, usageKey, relationshipId = null, sessionId = null, mode = "call", members = [user.id];
     if (channel === "us") {
@@ -163,25 +259,29 @@ export function createVoiceCallRouter({ store, mediator, assistant, provider = o
         instructions = privateInstructions(language, user.name);
       }
     }
-    if ([...calls.values()].some((call) => call.usageKey === usageKey && call.status === "active")) throw fail(409, "voice_already_active");
+    if ([...calls.values()].some((call) => call.usageKey === usageKey && call.status !== "closed")) throw fail(409, "voice_already_active");
     if (usedToday(usageKey) + 60 > DAILY_SECONDS) throw fail(429, "voice_daily_limit");
+    const call = { id: randomUUID().replace(/-/g, ""), requestId, members, userId: user.id, userName: user.name, channel, mode, language, relationshipId, sessionId, usageKey, reviewed, status: "starting", turns: new Map(), saved: false };
+    calls.set(call.id, call);
     // The cost controls (kill switch, the member's caps) admit the call before the provider opens it.
     // The call screen shows its own wording for these codes (CallPanel).
-    if (provider.configured) await runAiFeature({ feature: "voice_call", channel: "metered", userId: user.id, language }, async () => {})
-      .catch((error) => { throw error?.cost ? fail(429, error.scope === "monthly" ? "voice_monthly_limit" : error.scope === "kill_switch" ? "voice_paused" : "voice_daily_limit") : error; });
-    let started;
-    if (reviewed) {
-      const sdpAnswer = await mediator.createRealtimeSession({ sdp, language, transcriptionOnly: true, safetyIdentifier: createHash("sha256").update(user.id).digest("hex") });
-      started = { providerId: null, sdp: sdpAnswer };
-    } else {
-      await screenText(JSON.stringify(input));
-      await requireAiPermission(store, user.id, language);
-      started = await provider.start({ sdp, instructions, input, voice: process.env.OPENAI_LIVE_VOICE || "" });
-    }
-    const call = { id: randomUUID().replace(/-/g, ""), requestId, members, userId: user.id, userName: user.name, channel, mode, language, relationshipId, sessionId, usageKey, providerId: started.providerId, reviewed, answer: started.sdp, startedAt: clock(), status: "active", turns: new Map(), saved: false };
-    call.deadline = call.startedAt + Math.min(MAX_SECONDS, DAILY_SECONDS - usedToday(usageKey)) * 1000;
-    call.timer = setTimeout(() => void close(call, "time_limit"), call.deadline - clock()); call.timer.unref?.();
-    calls.set(call.id, call);
+    call.ready = (async () => {
+      if (provider.configured) await admit(user.id, language);
+      let started;
+      if (reviewed) {
+        const sdpAnswer = await mediator.createRealtimeSession({ sdp, language, transcriptionOnly: true, safetyIdentifier: createHash("sha256").update(user.id).digest("hex") });
+        started = { providerId: null, sdp: sdpAnswer };
+      } else {
+        await screenText(JSON.stringify(input));
+        await requireAiPermission(store, user.id, language);
+        started = await provider.start({ sdp, instructions, input, voice: process.env.OPENAI_LIVE_VOICE || "" });
+      }
+      Object.assign(call, { providerId: started.providerId, answer: started.sdp, startedAt: clock() });
+      call.deadline = call.startedAt + Math.min(MAX_SECONDS, DAILY_SECONDS - usedToday(usageKey)) * 1000;
+      register(call);
+    })().catch((error) => { call.status = "closed"; calls.delete(call.id); throw error; });
+    await call.ready;
+    if (call.endedReason) throw fail(409, "voice_session_ended");
     res.json({ id: call.id, sdp: call.answer, secondsLeft: Math.round((call.deadline - clock()) / 1000), ...(mode === "interview" ? { interview: true } : {}) });
   });
 
@@ -247,7 +347,7 @@ export function createVoiceCallRouter({ store, mediator, assistant, provider = o
 
   router.use((error, _req, res, next) => error.statusCode ? res.status(error.statusCode).json({ error: error.message, code: error.message }) : next(error));
   router.withdrawPermission = async (userId) => {
-    const affected = [...calls.values()].filter((c) => c.status === "active" && c.members.includes(userId));
+    const affected = [...calls.values()].filter((c) => c.status !== "closed" && c.members.includes(userId));
     await Promise.all([mediator.endRealtimeFor?.(userId), ...affected.map(async (c) => {
       await close(c, "ai_consent_required");
       if (c.reviewed && c.userId !== userId) await mediator.endRealtimeFor?.(c.userId);

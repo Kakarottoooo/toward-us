@@ -116,7 +116,8 @@ export function createReminderService({ store, sendPush, publicKey = "", enabled
   // review answers never leave their owner. Handles make a repeated tick or a retry a no-op.
   const announceDue = async () => {
     const current = now();
-    await tickFaceCalls({ store, now: current.getTime(), emit: onAnnounce, onEnd: onFaceEnd });
+    await tickFaceCalls({ store, now: current.getTime(), emit: onAnnounce, onEnd: onFaceEnd })
+      .catch((error) => console.error("Talk It Through maintenance failed", error?.code || error?.name || "error"));
     const post = async (relationshipId, userId, build) => {
       try {
         const result = await store.transaction(`relationship:${relationshipId}`, async (tx) => {

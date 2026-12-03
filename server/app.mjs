@@ -766,12 +766,15 @@ export function createApiApp({ store, mediator: rawMediator, production = false,
   app.use("/api", assistantRouter);
   const voiceCalls = createVoiceCallRouter({ store, mediator, assistant: assistantRouter.assistant, emit, activity });
   app.use("/api", voiceCalls);
-  const faceCalls = createFaceToFaceRouter({ store, mediator, emit, tell: relationshipRouter.emitToUsers, notify: (userId, message) => reminders.notifyMember?.(userId, message) });
+  const faceCalls = createFaceToFaceRouter({ store, mediator, voiceCalls, emit, tell: relationshipRouter.emitToUsers, notify: (userId, message) => reminders.notifyMember?.(userId, message) });
   finishFace = faceCalls.finish;
   app.use("/api", faceCalls);
   imessage = createIMessageChannel({ store, assistant: assistantRouter.assistant, mediator, emit, activity });
   app.use(imessage.router);
-  app.use("/api", createPrivacyRouter({ store, production, closeConnections, authLimits: limits, onPairingEnded: (userIds, relationshipId) => pairingChanged(userIds, relationshipId, "ended"), onAiWithdrawal: voiceCalls.withdrawPermission, oauthProviders, ...(email ? { email } : {}) }));
+  app.use("/api", createPrivacyRouter({ store, production, closeConnections, authLimits: limits, onPairingEnded: async (userIds, relationshipId, ended = []) => {
+    await Promise.all([...ended.map(faceCalls.finish), voiceCalls.stopFaceRealtime({ relationshipId })]);
+    await pairingChanged(userIds, relationshipId, "ended");
+  }, onAiWithdrawal: voiceCalls.withdrawPermission, oauthProviders, ...(email ? { email } : {}) }));
   app.use("/api", createReminderRouter({ service: reminders }));
   app.use("/api", createMemoryRouter({ store, emit }));
   app.use("/api", createTogetherRouter({ store, mediator, emit, activity, promises: promiseKeeper, profile: profileKeeper }));

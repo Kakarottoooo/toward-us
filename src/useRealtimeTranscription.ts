@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiErrorText, currentLanguage, inInterfaceLanguage } from "./i18n";
+import { fatalRealtimeError } from "./features/call/liveCall";
 
 type PartialTurn = { itemId: string; speakerId: string; text: string };
 
@@ -150,7 +151,9 @@ export function useRealtimeTranscription<T>({
         void commit(itemId, itemTextRef.current.get(itemId) || "");
         checkFinished();
       }
-      if (data.type === "error") onError(data.error?.message || "实时语音连接发生错误。");
+      if (getMicrophone && (data.type === "error" || data.type === "session.closed")) {
+        if (data.type === "session.closed" || fatalRealtimeError(data)) { stop(); onError(data.error?.code || "voice_session_ended"); }
+      } else if (data.type === "error") onError(data.error?.message || "实时语音连接发生错误。");
     } catch {
       onError("实时语音返回了无法识别的数据。");
     }

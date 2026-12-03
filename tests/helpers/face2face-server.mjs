@@ -20,7 +20,8 @@ globalThis.fetch = (input, options) => {
   return Promise.reject(new Error("External requests are disabled in the offline browser fixture"));
 };
 const structured = mediator.structured;
-mediator.createRealtimeSession = async ({ sdp }) => sdp;
+mediator.createRealtimeSession = async ({ sdp, includeProviderId }) => includeProviderId ? { sdp, providerId: crypto.randomUUID() } : sdp;
+mediator.endRealtimeById = async () => {};
 mediator.structured = async (params) => {
   if (params.name === "face_turn") return { say: "I hear you.", suggestPause: false };
   if (params.name !== "face_summary") return structured(params);
