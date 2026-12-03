@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { createRelationshipRecord, canViewRecord } from "./relationship-domain.mjs";
 import { validatePushSubscription } from "./push-delivery.mjs";
 import { announceInTogether, memberLanguage, togetherI18n } from "./together-domain.mjs";
+import { tickFaceCalls } from "./face2face-records.mjs";
 import { recordUsage } from "./usage.mjs";
 import { operationDiagnostic } from "./timing.mjs";
 
@@ -22,7 +23,7 @@ const TOGETHER_NOTIFY_MS = 10 * 60_000;
 const OWN_CHANNELS = new Set(["imessage", "native"]);
 const APNS_TOKEN = /^(?:[0-9a-f]{2}){8,256}$/i;
 
-export function createReminderService({ store, sendPush, publicKey = "", enabled = false, now = () => new Date(), internalSecret = "", onAnnounce = () => {}, sendIMessage = null, sendNative = null, nativeProviders = { fcm: Boolean(sendNative), apns: false }, groupsEnabled = () => false, onUndelivered = null }) {
+export function createReminderService({ store, sendPush, publicKey = "", enabled = false, now = () => new Date(), internalSecret = "", onAnnounce = () => {}, onFaceEnd, sendIMessage = null, sendNative = null, nativeProviders = { fcm: Boolean(sendNative), apns: false }, groupsEnabled = () => false, onUndelivered = null }) {
   const pushOn = enabled && typeof sendPush === "function";
   const nativeOn = typeof sendNative === "function";
   const reachablePhone = (item) => active(item) && item.token && nativeProviders[item.provider || "fcm"];
@@ -115,6 +116,7 @@ export function createReminderService({ store, sendPush, publicKey = "", enabled
   // review answers never leave their owner. Handles make a repeated tick or a retry a no-op.
   const announceDue = async () => {
     const current = now();
+    await tickFaceCalls({ store, now: current.getTime(), emit: onAnnounce, onEnd: onFaceEnd });
     const post = async (relationshipId, userId, build) => {
       try {
         const result = await store.transaction(`relationship:${relationshipId}`, async (tx) => {

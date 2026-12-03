@@ -11,6 +11,12 @@ type Options = {
   onCaptions: (rows: CaptionRow[]) => void;
   onTask: (pending: number) => void;
   onEnd: (rows: CaptionRow[]) => void;
+  face?: {
+    speaker: () => string;
+    speaking: (speakerId: string) => void;
+    label: (speakerId: string) => string;
+    caption: (id: string, speakerId: string | null, text: string) => void;
+  };
 };
 
 /** Caption pieces from the provider, merged into rows per speaker when the gap is short. */
@@ -47,6 +53,9 @@ export class LiveCall {
   private reviewedRows: CaptionRow[] = [];
   private audio = new Audio(); private delegations = new Set<string>(); private queue: Promise<void> = Promise.resolve(); private lastUserEnd = -1; private pending = 0;
   private timers: number[] = []; private resolveClosed: (() => void) | null = null;
+  private speakers = new Map<string, string>();
+  private responding = false;
+  private needsResponse = false;
   constructor(private options: Options) { this.audio.autoplay = true; this.audio.setAttribute("playsinline", ""); }
   private update(state: CallState, detail = "") { this.state = state; this.options.onState(state, detail); }
   private send(event: object) { if (this.channel?.readyState === "open") this.channel.send(JSON.stringify(event)); }
@@ -58,16 +67,17 @@ export class LiveCall {
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
       if (this.closed) { this.release(); return; }
+      if (this.muted) this.stream.getAudioTracks().forEach((track) => { track.enabled = false; });
       const pc = this.pc = new RTCPeerConnection();
       this.stream.getTracks().forEach((track) => pc.addTrack(track, this.stream!));
-      pc.ontrack = (event) => { if (this.options.reviewed) return; this.audio.srcObject = event.streams[0]; this.audio.play().catch(() => { this.speakerMuted = true; this.audio.muted = true; if (!this.closed) this.options.onState(this.state, "playback_blocked"); }); };
+      pc.ontrack = (event) => { if (this.closed || this.options.reviewed) return; this.audio.srcObject = event.streams[0] || new MediaStream([event.track]); this.audio.play().catch(() => { this.speakerMuted = true; this.audio.muted = true; if (!this.closed) this.options.onState(this.state, "playback_blocked"); }); };
       pc.onconnectionstatechange = () => {
         if (this.closed) return;
         if (pc.connectionState === "failed" || pc.connectionState === "closed") void this.end("connection_lost");
         if (pc.connectionState === "disconnected") this.later(5000, () => { if (!this.closed && pc.connectionState === "disconnected") void this.end("connection_lost"); });
       };
       const channel = this.channel = pc.createDataChannel("oai-events");
-      channel.onopen = () => { if (this.options.reviewed && !this.closed) this.update("connected"); };
+      channel.onopen = () => { if ((this.options.reviewed || this.options.face) && !this.closed) this.update("connected"); };
       channel.onmessage = (event) => { try { this.event(JSON.parse(event.data)); } catch { /* Ignore malformed provider events. */ } };
       channel.onclose = () => { if (!this.closed) void this.end("connection_lost"); };
       await pc.setLocalDescription(await pc.createOffer());
@@ -79,7 +89,7 @@ export class LiveCall {
       if (this.closed) return;
       const session = await this.options.start({ sdp: pc.localDescription!.sdp, requestId: crypto.randomUUID().replace(/-/g, "") });
       this.id = session.id;
-      if (this.closed) { await this.options.post("/api/voice/close", { id: this.id }).catch(() => {}); return; }
+      if (this.closed) { if (!this.options.face) await this.options.post("/api/voice/close", { id: this.id }).catch(() => {}); return; }
       this.later(session.secondsLeft * 1000, () => void this.end("time_limit"));
       await pc.setRemoteDescription({ type: "answer", sdp: session.sdp });
       this.later(20000, () => { if (this.state === "connecting") void this.end("connection_lost"); });
@@ -91,6 +101,26 @@ export class LiveCall {
   private event(event: ProviderEvent) {
     if (event.type === "session.closed") { this.resolveClosed?.(); if (!this.closed) void this.end("ended"); return; }
     if (this.closed) return;
+    if (this.options.face) {
+      const id = event.item_id;
+      if (event.type === "input_audio_buffer.speech_started" && id) {
+        const speaker = this.options.face.speaker();
+        this.speakers.set(id, speaker);
+        this.options.face.speaking(speaker);
+      }
+      if (event.type === "conversation.item.input_audio_transcription.completed" && id) {
+        const speaker = this.speakers.get(id);
+        this.speakers.delete(id);
+        if (speaker && event.transcript?.trim()) {
+          this.options.face.caption(id, speaker, event.transcript);
+          this.faceText(speaker, event.transcript, id);
+        }
+      }
+      if (event.type === "response.output_audio_transcript.done" && id && event.transcript?.trim()) this.options.face.caption(id, null, event.transcript);
+      if (event.type === "response.done") { this.responding = false; this.options.onTask(0); this.faceRespond(); }
+      if (event.type === "error" || event.type === "conversation.item.input_audio_transcription.failed") void this.end("connection_lost");
+      return;
+    }
     if (this.options.reviewed) {
       if (event.type === "error" || event.type === "conversation.item.input_audio_transcription.failed") { void this.end("connection_lost"); return; }
       if (event.type === "conversation.item.input_audio_transcription.completed" && event.item_id && event.transcript?.trim()) this.reviewTurn(event.item_id, event.transcript.trim());
@@ -114,6 +144,20 @@ export class LiveCall {
       try { const result = await this.options.post("/api/voice/turn", { id: this.id, turnId: id, text: request.text }); if (!this.closed) reply(String(result.spoken || result.reply || "Done.").slice(0, 450)); }
       catch { if (!this.closed) reply("The backend did not return a confirmed result. Say it is not confirmed; do not claim success or repeat the action. They can check in the app."); }
     }).catch(() => {}).finally(() => { this.pending -= 1; this.options.onTask(this.pending); });
+  }
+
+  faceText(speaker: string, text: string, audioItem?: string) {
+    if (!this.options.face || this.channel?.readyState !== "open") return;
+    if (audioItem) this.send({ type: "conversation.item.delete", item_id: audioItem });
+    this.send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text: `[${this.options.face.label(speaker)}] ${text}` }] } });
+    this.needsResponse = true;
+    this.faceRespond();
+  }
+  private faceRespond() {
+    if (!this.needsResponse || this.responding) return;
+    this.needsResponse = false; this.responding = true;
+    this.options.onTask(1);
+    this.send({ type: "response.create" });
   }
 
   // The native app receives only microphone transcripts over WebRTC. Only an accepted server reply is displayed or spoken.
@@ -141,7 +185,7 @@ export class LiveCall {
   mute() {
     this.muted = !this.muted;
     this.stream?.getAudioTracks().forEach((track) => { track.enabled = !this.muted; });
-    if (!this.options.reviewed) this.send({ type: this.muted ? "session.input_audio.mute" : "session.input_audio.unmute", event_id: crypto.randomUUID() });
+    if (!this.options.reviewed && !this.options.face) this.send({ type: this.muted ? "session.input_audio.mute" : "session.input_audio.unmute", event_id: crypto.randomUUID() });
     return this.muted;
   }
   speaker() {
@@ -157,6 +201,7 @@ export class LiveCall {
   }
   async end(reason = "ended") {
     if (this.closed) return;
+    if (this.options.face) { this.closed = true; this.release(); this.update("ended", reason); return; }
     this.closed = true; this.update("ending", reason);
     this.stream?.getTracks().forEach((track) => track.stop()); this.audio.pause();
     const closed = new Promise<void>((resolve) => { this.resolveClosed = resolve; });

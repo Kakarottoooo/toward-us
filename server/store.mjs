@@ -521,7 +521,7 @@ export async function createFileStore(filePath, { foldBytes = 4 * 1024 * 1024 } 
     async relationshipSnapshotForUser(userId) {
       const relationshipId = state().memberships[userId]?.relationshipId;
       // Metering rows and archived Us history stay out of every snapshot; archives are read on demand by together-domain.
-      return Object.fromEntries(GRAPH_COLLECTIONS.filter((collection) => !["productEvents", "aiUsage", "togetherArchives", "matches", "purchases", "betaCodes", "referrals"].includes(collection)).map((collection) => [collection, Object.values(state().relationshipGraph[collection]).filter((record) => accessibleRecord(collection, record, userId)).map(copyEntry)]));
+      return Object.fromEntries(GRAPH_COLLECTIONS.filter((collection) => !["productEvents", "aiUsage", "togetherArchives", "matches", "purchases", "betaCodes", "referrals", "faceToFaceCalls"].includes(collection)).map((collection) => [collection, Object.values(state().relationshipGraph[collection]).filter((record) => accessibleRecord(collection, record, userId)).map(copyEntry)]));
     },
   };
   const store = Object.fromEntries(Object.entries(implementation).map(([name, value]) => [name,

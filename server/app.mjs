@@ -53,6 +53,7 @@ import { createPhotoMemoryRouter } from "./photo-memories.mjs";
 import { createHandoffRouter } from "./handoff.mjs";
 import { createChatImportRouter } from "./chat-import.mjs";
 import { createVoiceCallRouter } from "./voice-call.mjs";
+import { createFaceToFaceRouter } from "./face2face-router.mjs";
 import { sendHeadsUps } from "./heads-up.mjs";
 import { screenDeferredMessages } from "./together-domain.mjs";
 import { createSuggestionsRouter } from "./suggestions-router.mjs";
@@ -111,7 +112,8 @@ export function createApiApp({ store, mediator: rawMediator, production = false,
   // The iMessage channel (couple group creation and mirroring) is also built below; pairing and phone linking call into it.
   let imessage = null;
   const nativePush = reminderService ? null : createNativePush();
-  const reminders = reminderService || createReminderService({ store, ...createPushDelivery(), internalSecret: process.env.REMINDER_RUN_SECRET, onAnnounce: (...args) => emitTogether(...args), sendIMessage: sendblue.live() || process.env.SENDBLUE_DRYRUN_FILE ? (phone, text) => sendblue.send(phone, text) : null, sendNative: nativePush?.configured ? nativePush.send : null, nativeProviders: nativePush?.providers, groupsEnabled: () => sendblue.groupsEnabled(), onUndelivered: async (reminder) => {
+  let finishFace;
+  const reminders = reminderService || createReminderService({ store, ...createPushDelivery(), internalSecret: process.env.REMINDER_RUN_SECRET, onAnnounce: (...args) => emitTogether(...args), onFaceEnd: (call) => finishFace?.(call), sendIMessage: sendblue.live() || process.env.SENDBLUE_DRYRUN_FILE ? (phone, text) => sendblue.send(phone, text) : null, sendNative: nativePush?.configured ? nativePush.send : null, nativeProviders: nativePush?.providers, groupsEnabled: () => sendblue.groupsEnabled(), onUndelivered: async (reminder) => {
     // No phone, browser or iMessage to reach: the due reminder is said in Just me instead, so it still shows (QA round 6).
     const language = normalizeLanguage((await store.getUserById(reminder.ownerUserId))?.language);
     const title = String(reminder.title || "").slice(0, 120);
@@ -764,6 +766,9 @@ export function createApiApp({ store, mediator: rawMediator, production = false,
   app.use("/api", assistantRouter);
   const voiceCalls = createVoiceCallRouter({ store, mediator, assistant: assistantRouter.assistant, emit, activity });
   app.use("/api", voiceCalls);
+  const faceCalls = createFaceToFaceRouter({ store, mediator, emit, tell: relationshipRouter.emitToUsers, notify: (userId, message) => reminders.notifyMember?.(userId, message) });
+  finishFace = faceCalls.finish;
+  app.use("/api", faceCalls);
   imessage = createIMessageChannel({ store, assistant: assistantRouter.assistant, mediator, emit, activity });
   app.use(imessage.router);
   app.use("/api", createPrivacyRouter({ store, production, closeConnections, authLimits: limits, onPairingEnded: (userIds, relationshipId) => pairingChanged(userIds, relationshipId, "ended"), onAiWithdrawal: voiceCalls.withdrawPermission, oauthProviders, ...(email ? { email } : {}) }));

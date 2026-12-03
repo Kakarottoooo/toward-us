@@ -10,13 +10,15 @@ export function useRealtimeTranscription<T>({
   onError: reportError,
   onTranscript,
   onSpeechStarted,
+  getMicrophone,
 }: {
   endpoint: string;
   speakerId: string;
   onCommitted: (payload: T) => void;
   onError: (message: string, source: "microphone" | "connection") => void;
-  onTranscript?: (text: string, itemId: string) => Promise<T>;
-  onSpeechStarted?: (itemId: string) => void;
+  onTranscript?: (text: string, itemId: string, speakerId: string) => Promise<T>;
+  onSpeechStarted?: (itemId: string, speakerId: string) => void;
+  getMicrophone?: () => Promise<MediaStream>;
 }) {
   // The messages below (and the server's) are Chinese; English and Spanish screens get their own words.
   const onError = (message: string, source: "microphone" | "connection" = "connection") => reportError(inInterfaceLanguage(message, currentLanguage()), source);
@@ -104,7 +106,7 @@ export function useRealtimeTranscription<T>({
     if (!text) return;
     try {
       if (callbacksRef.current.onTranscript) {
-        const payload = await callbacksRef.current.onTranscript(text, itemId);
+        const payload = await callbacksRef.current.onTranscript(text, itemId, turnSpeaker);
         callbacksRef.current.onCommitted(payload);
         return;
       }
@@ -128,7 +130,7 @@ export function useRealtimeTranscription<T>({
       const itemId = String(data.item_id || "");
       if (completedRef.current.has(itemId)) return;
       if (data.type === "input_audio_buffer.speech_started" && itemId) {
-        callbacksRef.current.onSpeechStarted?.(itemId);
+        callbacksRef.current.onSpeechStarted?.(itemId, speakerRef.current);
         itemSpeakersRef.current.set(itemId, speakerRef.current);
         itemTextRef.current.set(itemId, "");
         setPartial({ itemId, speakerId: speakerRef.current, text: "" });
@@ -167,7 +169,7 @@ export function useRealtimeTranscription<T>({
     let microphoneReady = false;
     try {
       let permissionTimedOut = false;
-      const microphone = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }).then((stream) => {
+      const microphone = (getMicrophone ? getMicrophone() : navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })).then((stream) => {
         if (permissionTimedOut || generation !== generationRef.current) { stream.getTracks().forEach((track) => track.stop()); throw new Error("麦克风授权已超时，请重新点击并允许访问。"); }
         return stream;
       });
@@ -182,9 +184,10 @@ export function useRealtimeTranscription<T>({
       stream.getAudioTracks().forEach((track) => peer.addTrack(track, stream));
       channel.onmessage = (event) => { if (generation === generationRef.current) handleEvent(event); };
       channel.onopen = () => { if (generation !== generationRef.current) return; if (connectionTimerRef.current !== null) window.clearTimeout(connectionTimerRef.current); connectionTimerRef.current = null; setConnecting(false); setListening(true); };
-      channel.onclose = () => { if (generation === generationRef.current) stop(); };
+      const lost = () => { if (generation === generationRef.current) { stop(); if (getMicrophone) onError("voice_connection_uncertain"); } };
+      channel.onclose = lost;
       peer.onconnectionstatechange = () => {
-        if (generation === generationRef.current && ["failed", "closed", "disconnected"].includes(peer.connectionState)) stop();
+        if (["failed", "closed", "disconnected"].includes(peer.connectionState)) lost();
       };
       peerRef.current = peer;
       channelRef.current = channel;
@@ -211,5 +214,6 @@ export function useRealtimeTranscription<T>({
     }
   };
 
-  return { listening, connecting, partial, start, finish, stop };
+  const setMuted = (muted: boolean) => streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+  return { listening, connecting, partial, start, finish, stop, setMuted };
 }
