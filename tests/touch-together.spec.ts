@@ -12,7 +12,8 @@ test("a touch reaches the partner, who touches back from anywhere in the app", a
 
   await pageA.goto("/");
   await pageA.getByTestId("start-button").click();
-  await pageA.getByRole("button", { name: "ZH", exact: true }).click();
+  await pageA.locator('.auth-screen button[aria-haspopup="menu"]').click();
+  await pageA.getByRole("menuitemradio", { name: "中文" }).click();
   await signUp(pageA, "百福", `touch-a-${suffix}@example.invalid`);
   await expect.poll(async () => Boolean((await (await a.request.get("/api/auth/me")).json().catch(() => ({})))?.user?.id), { timeout: 30_000 }).toBe(true);
   const invited = await pageA.evaluate(async () => (await fetch("/api/partner/invitations", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: "{}" })).json());

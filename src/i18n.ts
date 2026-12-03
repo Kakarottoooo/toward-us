@@ -3,23 +3,31 @@ import statusCodes from "../shared/http-error-status.json";
 export type Language = "zh" | "en" | "es";
 
 export const languages: Language[] = ["zh", "en", "es"];
+export const languageNames: Record<Language, string> = { zh: "中文", en: "English", es: "Español" };
 
 export function isLanguage(value: string | null): value is Language {
   return value === "zh" || value === "en" || value === "es";
 }
 
-export function initialLanguage(): Language {
+export function storedLanguage(): Language | null {
   try {
     const stored = localStorage.getItem("toward-us.language");
     if (isLanguage(stored)) return stored;
   } catch { /* Storage can be unavailable on first launch. */ }
-  if (typeof navigator !== "undefined") {
-    for (const tag of navigator.languages?.length ? navigator.languages : [navigator.language]) {
-      const language = tag?.toLowerCase().split(/[-_]/)[0];
-      if (isLanguage(language)) return language;
-    }
-  }
-  return "en";
+  return null;
+}
+
+export function deviceLanguages(): (Language | null)[] {
+  if (typeof navigator === "undefined") return [];
+  const tags = navigator.languages?.length ? navigator.languages : [navigator.language];
+  return tags.map((tag) => {
+    const language = tag?.toLowerCase().split(/[-_]/)[0];
+    return isLanguage(language) ? language : null;
+  });
+}
+
+export function initialLanguage(): Language {
+  return storedLanguage() ?? deviceLanguages().find((language) => language !== null) ?? "en";
 }
 
 export function languageTag(language: Language) {

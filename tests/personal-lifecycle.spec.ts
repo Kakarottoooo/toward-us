@@ -82,12 +82,13 @@ test("an unpaired person sees their memories, schedules a reminder and reaches s
   await page.getByTestId("settings-memory").click();
   await expect(page.locator(".memory-workspace .memory-text")).toContainText("先休息十分钟");
   await page.getByTestId("back-to-conversation").click();
-  await page.getByRole("button", { name: "ES", exact: true }).click();
+  const languageRow = page.getByTestId("settings-language");
+  await languageRow.getByRole("button", { name: "Español", exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole("heading", { name: "Ajustes" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  for (const language of ["ZH", "EN", "ES"]) {
-    const button = page.getByRole("button", { name: language, exact: true });
+  for (const language of ["中文", "English", "Español"]) {
+    const button = languageRow.getByRole("button", { name: language, exact: true });
     const bounds = await button.boundingBox();
     expect(bounds).not.toBeNull();
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);

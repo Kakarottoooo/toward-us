@@ -7,9 +7,9 @@ import { createApiApp } from "../server/app.mjs";
 import { createFileStore } from "../server/store.mjs";
 import { createRelationshipRecord } from "../server/relationship-domain.mjs";
 
-// AGENTS.md: in English or Spanish mode no Chinese interface text appears; only the English wordmark stays. App Store
+// AGENTS.md: in English or Spanish mode only the language controls and welcome offer can show Chinese. App Store
 // screenshots (11-12) still found Chinese reasons under the suggestions, a Chinese daily question for a Spanish couple and
-// "1 items". This walks the main screens of a paired fictional couple in EN and ES and fails on any CJK character. All the
+// "1 items". This walks the main screens of a paired fictional couple in EN and ES and flags unmarked CJK text. All the
 // couple's own words are in the screen's language, so any CJK on screen is the App's, not theirs. The model stand-in
 // deliberately answers in Chinese, as a real model sometimes does: the server must keep that off English and Spanish screens.
 const CJK = /[぀-ヿ㐀-鿿가-힯！-～]/;

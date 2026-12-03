@@ -74,7 +74,7 @@ test("private dictation stays in an editable draft until send, and supports inte
   await expect(page.getByTestId("drawer-moments")).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { voiceTest: { stopped: number } }).voiceTest.stopped)).toBeGreaterThan(1);
   await page.getByTestId("drawer-settings").click();
-  await page.getByRole("button", { name: "ES", exact: true }).click();
+  await page.getByTestId("settings-language").getByRole("button", { name: "Español", exact: true }).click();
   await page.getByTestId("back-to-conversation").click();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByTestId("conversation-input")).toHaveAttribute("placeholder", "Pega lo que dijo…");

@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Bell, Brain, CaretRight, Crown, Check, ClockCounterClockwise, DownloadSimple, Eye, FileText, Flag, Heart, Key, Lifebuoy, LinkBreak, ListChecks, ShieldCheck, SignOut, Sticker, Translate, Trash, UserMinus, UsersThree } from "@phosphor-icons/react";
-import { counted, initialOf, isolate, languageTag, localized, type Language } from "../../i18n";
+import { counted, initialOf, isolate, languageNames, languageTag, languages, localized, type Language } from "../../i18n";
 import { KeyboardInput, KeyboardTextarea, useKeyboard } from "../../mobile";
 import { BottomSheet } from "../navigation/Sheet";
 import { PageHeader, readUsHidden, usHiddenKey } from "../conversation/ConversationHome";
@@ -22,7 +22,6 @@ type PrivacyData = { privateRetentionDays: number | null; recoveryEnabled: boole
 type PendingAction = { kind: "retention" | "recovery" | "export" | "delete-private" | "leave" | "account" | "ai"; days?: number | null } | { kind: "withdraw"; summary: Summary };
 type Page = "account" | "main" | "access" | "referrals" | "membership" | "founder" | "profile" | "notifications" | "processors" | "memory" | "retention" | "summaries" | "history" | "recovery" | "character" | "report";
 type SettingsProps = { onName: (name: string, addedPassword?: boolean) => void; onFeedback?: () => void; initialPage?: "character" | "profile" | "membership" | "referrals" | "processors"; onAsk?: (text: string) => void; onEarlierPeople?: () => void; user: { id: string; name: string; email: string; passwordless?: boolean }; relationshipId: string | null; partnerName: string | null; language: Language; onLanguage: (language: Language) => void; onBack: () => void; onLogout: () => void; onLeft: () => void | Promise<void>; onAiConsent?: (at: string | null) => void; onDeleted: () => void | Promise<void> };
-const LANGUAGES: Language[] = ["zh", "en", "es"];
 
 type AccountBridge = { info(): Promise<{ app_version: string; build: string }>; shareExport?(options: { contents: string }): Promise<{ completed: boolean }> };
 const accountBridge = () => (window as Window & { Capacitor?: { Plugins?: { OureverFeedback?: AccountBridge } } }).Capacitor?.Plugins?.OureverFeedback;
@@ -34,7 +33,7 @@ function downloadFile(contents: string, filename: string, type: string) {
 }
 
 /** One settings row in the grouped-list style of mature phone apps: icon, label, current value, and where it leads. */
-function Row({ icon, tone = "blue", label, value, onClick, danger = false, testId, children }: { icon: ReactNode; tone?: "blue" | "green" | "gray" | "red" | "pink"; label: string; value?: string; onClick?: () => void; danger?: boolean; testId?: string; children?: ReactNode }) {
+function Row({ icon, tone = "blue", label, value, onClick, danger = false, testId, children }: { icon: ReactNode; tone?: "blue" | "green" | "gray" | "red" | "pink"; label: ReactNode; value?: string; onClick?: () => void; danger?: boolean; testId?: string; children?: ReactNode }) {
   const body = <><span className={`settings-icon tone-${tone}`}>{icon}</span><span className={`settings-label ${danger ? "danger" : ""}`}>{label}</span>{children}{value && <span className="settings-value">{value}</span>}{onClick && !children && <CaretRight size={16} weight="bold" className="settings-chevron" />}</>;
   return onClick ? <button type="button" className="settings-row" onClick={onClick} data-testid={testId}>{body}</button> : <div className="settings-row" data-testid={testId}>{body}</div>;
 }
@@ -190,8 +189,12 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
       <Row icon={<Heart size={18} weight="fill" />} tone="pink" label={titles.profile} value={partnerName ? t(`你、${isolate(partnerName)}和你们俩`, `You, ${isolate(partnerName)}, and the two of you`, `Tú, ${isolate(partnerName)} y los dos juntos`) : ""} onClick={() => open("profile")} testId="settings-profile" />
     </Group>
     <Group title={t("通用", "General", "General")}>
-      <Row icon={<Translate size={18} weight="bold" />} label={t("语言", "Language", "Idioma")}>
-        <span className="settings-segmented" role="group" aria-label={t("选择界面语言", "Choose display language", "Elegir idioma de la interfaz")}>{LANGUAGES.map((item) => <button key={item} type="button" className={language === item ? "active" : ""} aria-pressed={language === item} onClick={() => onLanguage(item)}>{item.toUpperCase()}</button>)}</span>
+      <Row icon={<Translate size={18} weight="bold" />} testId="settings-language" label={language === "en"
+        ? <>Language · <span lang="zh-CN">语言</span></>
+        : <>{t("语言", "Language", "Idioma")} · <span lang="en">Language</span></>}>
+        <span className="settings-segmented" role="group" aria-label={t("选择界面语言", "Choose display language", "Elegir idioma de la interfaz")}>
+          {languages.map((item) => <button key={item} type="button" lang={languageTag(item)} className={language === item ? "active" : ""} aria-pressed={language === item} onClick={() => onLanguage(item)}>{languageNames[item]}</button>)}
+        </span>
       </Row>
       <Row icon={<Bell size={18} weight="bold" />} tone="red" label={titles.notifications} onClick={() => open("notifications")} testId="settings-notifications" />
       <Row icon={<Sticker size={18} weight="bold" />} tone="pink" label={titles.character} value={characterValue} onClick={() => open("character")} testId="settings-character" />
