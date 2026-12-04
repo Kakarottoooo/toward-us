@@ -179,7 +179,7 @@ export function usePartnerInvite({ userId, language, pairing, onPairingChange, o
     : sent ? t("等待伴侣加入", "Waiting for your partner", "Esperando a tu pareja")
     : t("邀请你的伴侣", "Invite your partner", "Invita a tu pareja");
   const primary = cancelled || expired ? t("生成新链接", "Create a new link", "Crear un enlace nuevo")
-    : sent ? t("再次分享", "Share again", "Compartir de nuevo") : title;
+    : sent ? t("再次分享", "Share again", "Compartir de nuevo") : t("分享邀请链接", "Share invite link", "Compartir enlace de invitación");
   const loadingText = working === "prepare" ? t("正在准备链接…", "Preparing link…", "Preparando el enlace…")
     : working === "cancel" ? t("正在取消…", "Cancelling…", "Cancelando…")
     : t("正在处理邀请…", "Updating invite…", "Actualizando la invitación…");

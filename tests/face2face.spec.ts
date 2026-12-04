@@ -139,13 +139,14 @@ test("375 px EN / ES separate phones: live join, peer audio, visible pause and e
   const { a, b, close } = await couple(browser, baseURL!, ["en", "es"]);
   try {
     await start(a, "two");
-    await expect(b.getByTestId("face-invite")).toContainText("Alex quiere hablar contigo");
+    await expect(b.getByTestId("face-invite").locator("header")).toHaveText("Alex");
+    await expect(b.getByTestId("face-invite")).toContainText("Quiere hablarlo contigo cara a cara");
     await b.getByTestId("face-join").click();
     await expect(a.getByTestId("face-live")).toBeVisible();
     await expect(b.getByTestId("face-live")).toBeVisible();
     await expect(a.getByTestId("face-connection")).toHaveText("Connected", { timeout: 20_000 });
     await expect(b.getByTestId("face-connection")).toHaveText("Conectados");
-    await a.getByTestId("face-pause-length").selectOption("5");
+    await a.getByTestId("face-pause-length").getByRole("button", { name: "5 min" }).click();
     await a.getByTestId("face-pause").click();
     await expect(b.getByTestId("face-countdown")).toContainText(/5:00|4:5[0-9]/);
     await expect(b.getByTestId("face-text")).toHaveCount(0);
@@ -169,7 +170,7 @@ test("375 px invitation can be declined or missed", async ({ browser, baseURL })
   try {
     await start(a, "two");
     await b.getByTestId("face-decline").click();
-    await expect(a.getByText("Alex invited you to talk it through. Try another time.")).toBeVisible();
+    await expect(a.getByText("You invited your partner to talk it through. Try another time.")).toBeVisible();
     await expect(a.getByTestId("face-invite")).toHaveCount(0);
     await start(a, "two");
     await expect(b.getByTestId("face-join")).toBeVisible();
@@ -182,10 +183,12 @@ test("375 px invitation can be declined or missed", async ({ browser, baseURL })
 test("427 px Spanish shared phone: touch targets and controls remain on screen", async ({ browser, baseURL }) => {
   const { a, close } = await couple(browser, baseURL!, ["es", "es"], 427);
   try {
-    await start(a, "same");
+    await a.getByTestId("start-call").click();
+    await a.getByTestId("face-choose-mode").click();
+    await expect(a.getByText(/Bloquear la pantalla/)).toBeVisible();
+    await a.getByTestId("face-same").click();
     await expect(a.getByRole("heading", { name: "Hablemos cara a cara" })).toBeVisible();
     await expect(a.getByTestId("face-end")).toBeInViewport();
-    await expect(a.getByTestId("face-live").getByText(/Bloquear la pantalla/)).toBeVisible();
     for (const testId of ["face-mute", "face-speaker-toggle", "face-end", "face-pause"]) {
       const bounds = (await a.getByTestId(testId).boundingBox())!;
       expect(bounds.height).toBeGreaterThanOrEqual(44);

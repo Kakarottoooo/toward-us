@@ -1,5 +1,5 @@
 import type { Pairing } from "../../Prototype";
-import { InviteBar, InvitePanel, usePartnerInvite } from "./PartnerInvite";
+import { InvitePanel, usePartnerInvite } from "./PartnerInvite";
 import { ReportReply } from "../feedback/ReportReply";
 import { Fragment, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Copy, PawPrint, GameController, Sparkle, UserCircle, Drop, ChatCircleText, Lightbulb, WhatsappLogo, ForkKnife, ShoppingCart, ArrowLeft, ArrowRight, ArrowSquareOut, CalendarPlus, EnvelopeSimple, MapPin, Phone, CalendarBlank, ChatCircleDots, ChatsCircle, CheckCircle, Heart, ClockCounterClockwise, GearSix, HandHeart, ImageSquare, Images, List, ListBullets, ListChecks, LockKey, Microphone, NotePencil, PaperPlaneRight, StopCircle, ShareNetwork, UserPlus, UsersThree, X } from "@phosphor-icons/react";
@@ -17,10 +17,12 @@ import { importAction, importPastedChat, isChatFile, listImports, looksLikePaste
 import { CallPanel, CallRecord } from "../call/CallPanel";
 import { FaceInvitation, FaceLivePanel, FaceModePicker, FaceSummary } from "../call/FaceToFace";
 import { AgreementEditor } from "../decisions/DecisionControls";
-import { faceActive, faceProblem, faceTitle, useFaceSession, type FaceCall, type facePost } from "../call/faceSession";
+import { faceActive, faceProblem, faceTitle, type FaceSession, type FaceCall, type facePost } from "../call/faceSession";
 import { togetherStats } from "../moments/together";
 import { StoryCard, StoryView, type Story } from "../story/StoryCard";
-import { CharacterOffer, characterOwed } from "./OnboardingTour";
+import { CharacterOffer, UsPrivacyIntro, characterOwed } from "./OnboardingTour";
+import { CrisisHelp, crisisHelpTitle } from "../privacy/CrisisHelp";
+import { AllowanceNotice } from "../membership/AllowanceNotice";
 import { DailyQuestionCard, type DailyAnswerInput, type DailyAnswers, type DailyPlay } from "./DailyQuestionCard";
 import { QuickReply } from "./QuickReply";
 import { WatchCheckCard } from "../moments/WatchedShelf";
@@ -55,7 +57,7 @@ type SpaceSummary = { id: string; title: string; layout: string; visibility: str
 type CallTranscript = { minutes: number; rows: Array<{ role: string; text: string }> };
 type PrivateMessage = { stopped?: boolean; itemId?: string; copyableReply?: string; replyOptions?: { intro: string; choices: Array<{label: string; text: string; copyOnly?: boolean}> }; screenshotPending?: boolean; sources?: ConversationSource[]; id: string; role: "user" | "assistant"; kind?: string; text: string; createdAt: string; cards?: Card[]; photoIds?: string[]; call?: CallTranscript; dateCheck?: { title: string; date: string }; dateAnswer?: { rating: "great" | "ok" | "meh"; told: boolean }; personId?: string };
 type Attachment = { key: string; preview: string; id: string | null; failed?: boolean };
-type Session = { id: string; language: Language; timezone: string; version: number; messages: PrivateMessage[]; earlierPages?: number };
+type Session = { id: string; personId?: string; language: Language; timezone: string; version: number; messages: PrivateMessage[]; earlierPages?: number };
 type Ref = Partial<ConversationSource> & { type: string; id: string; version?: number; title?: string; url?: string; requestFor?: string; system?: string; openOn?: string };
 type SharedMessage = { nudgedAt?: string; partnerAnswered?: boolean; removedAt?: string; deliveredAt?: string; readAt?: string; replyTo?: string; id: string; role: "member" | "agent"; actorUserId: string | null; recordedByUserId?: string; kind: "text" | "relay" | "agreement_card" | "reminder" | "review" | "call" | "story" | "daily_question" | "nudge" | "letter_sealed" | "letter" | "game" | "match_invite" | "watch_check"; watch?: { title: string; date: string }; watchAnswer?: { by: string; finished: boolean } | null; game?: GameRound; match?: { id: string; game: string; invitedBy: string }; call?: CallTranscript; story?: Story; answers?: DailyAnswers & GameAnswers; dailyPlay?: DailyPlay; day?: string; text: string; i18n?: Partial<Record<Language, string>>; translations?: Partial<Record<Language, { text: string; options?: string[] }>>; refs: Ref[]; createdAt: string; photoIds?: string[] };
 type Draft = { title: string; summary: string; terms: string[]; unresolvedPoints?: string[] };
@@ -63,7 +65,7 @@ type Together = { pet?: PetView | null; care?: { name: string } | null; nextMeet
 type ApiError = Error & { status?: number; code?: string };
 type SharedRecipient = "partner" | "assistant";
 type SharedSend = { text: string; itemId: string; photoIds: string[]; speaker: "me" | "partner"; recipient?: SharedRecipient };
-type Unsent = { text: string; itemId: string; photoIds?: string[] };
+type Unsent = { text: string; itemId: string; personId?: string | null; photoIds?: string[]; spoken?: boolean; failure?: "help" | "manual" | "connection" };
 const DRAFT_LIMIT = 2000;
 const AGENT_CALL = /(?:^|[^\p{L}\p{N}_.@+-])@(?:ourever|pinky|agent)(?![a-z0-9_])|^\s*(?:ourever|pinky)(?:\s*[,，:：、]|\s+(?:help|please|can you|could you|ayuda|ayúda|por favor|puedes)\b|[， ]*(?:帮我们|帮我|请问|请帮))/iu;
 const sharedRecipient = (text: string, ask: boolean | null): SharedRecipient => (ask ?? AGENT_CALL.test(text)) ? "assistant" : "partner";
@@ -79,7 +81,7 @@ export const readUsHidden = (userId: string) => { try { return localStorage.getI
 // Back after this long away counts as opening the app again, so the fresh-start suggestions may show once more.
 const REOPEN_AFTER = 30 * 60_000;
 
-export function ConversationHome({ user, pairing, language, aiOff = false, aiOffReason = "", onOpen, onPrivacy, onFeedback, onPair, onRefreshPairing, onPairingChange, onAccessChanged }: { user: { id: string; name: string; nameSet?: boolean }; pairing: Pairing | null; language: Language; aiOff?: boolean; aiOffReason?: string; onPrivacy: (page?: "character" | "profile" | "membership" | "referrals" | "processors") => void; onFeedback: (from: string) => void; onLogout: () => void; onOpen: (url: string) => void; onPair: () => void; onRefreshPairing: () => Promise<void>; onPairingChange: (next: Pairing | null) => void; onAccessChanged: () => void }) {
+export function ConversationHome({ user, pairing, face, joinedFaceId, language, aiOff = false, aiOffReason = "", onOpen, onPrivacy, onFeedback, onPair, onRefreshPairing, onPairingChange, onAccessChanged }: { user: { id: string; name: string; nameSet?: boolean }; pairing: Pairing | null; face: FaceSession | null; joinedFaceId: string | null; language: Language; aiOff?: boolean; aiOffReason?: string; onPrivacy: (page?: "character" | "profile" | "membership" | "referrals" | "processors") => void; onFeedback: (from: string) => void; onLogout: () => void; onOpen: (url: string) => void; onPair: () => void; onRefreshPairing: () => Promise<void>; onPairingChange: (next: Pairing | null) => void; onAccessChanged: () => void }) {
   const t = (zh: string, en: string, es: string) => localized(language, zh, en, es);
   const paired = pairing?.status === "active";
   const channelKey = `toward-us:conversation-channel:${user.id}`, sessionKey = `toward-us:conversation-session:${user.id}`;
@@ -90,11 +92,7 @@ export function ConversationHome({ user, pairing, language, aiOff = false, aiOff
   // Why the AI-off card is showing, when a tap on something that needs AI brought the member here (QA round 4).
   const [aiOffWhy, setAiOffWhy] = useState(aiOffReason);
   useEffect(() => { if (aiOffReason) setAiOffWhy(aiOffReason); }, [aiOffReason]);
-  // The invite bar in Just me can be put away; the menu still invites (QA round 4).
-  const inviteBarKey = `ourever:invite-bar-hidden:${user.id}`;
-  const [inviteBarHidden, setInviteBarHidden] = useState(() => { try { return localStorage.getItem(inviteBarKey) === "1"; } catch { return false; } });
-  const hideInviteBar = () => { setInviteBarHidden(true); try { localStorage.setItem(inviteBarKey, "1"); } catch { /* hidden for this visit */ } };
-  const [channel, setChannel] = useState<Channel>(() => { if (usHidden) return "me"; try { const asked = new URLSearchParams(location.search).get("channel"); return asked === "us" || (!asked && (history.state as { channel?: string } | null)?.channel === "us") ? "us" : "me"; } catch { return "me"; } });
+  const [channel, setChannel] = useState<Channel>(() => { if (!paired && new URLSearchParams(location.search).has("partnerInvite")) return "us"; if (usHidden) return "me"; try { const asked = new URLSearchParams(location.search).get("channel"); return asked === "us" || (!asked && (history.state as { channel?: string } | null)?.channel === "us") ? "us" : "me"; } catch { return "me"; } });
   // The conversation last shown (savedView.ts) is drawn at once, opening the App or coming back from another page.
   const cached = readView(user.id);
   const [session, setSession] = useState<Session | null>(() => (cached?.session as Session | null) ?? null);
@@ -166,19 +164,19 @@ export function ConversationHome({ user, pairing, language, aiOff = false, aiOff
   const fileRef = useRef<HTMLInputElement>(null);
   const { ask: confirmImport, dialog: importDialog } = useImportDisclosure(language);
   const pastedDraft = useRef<Record<Channel, boolean>>({ me: false, us: false });
-  const [queued, setQueued] = useState<Array<{ text: string; itemId: string }>>([]);
+  const [queued, setQueued] = useState<Unsent[]>([]);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<Unsent[]>(() => privateOutbox.read());
   const [notice, setNotice] = useState("");
+  const [crisisHelp, setCrisisHelp] = useState(false);
   const invitation = usePartnerInvite({ userId: user.id, language, pairing, onPairingChange, onRefreshPairing });
   // A link to the spaces without naming one opens the menu, where the spaces are listed.
   const [drawer, setDrawer] = useState(() => { const params = new URLSearchParams(location.search); return params.get("view") === "space" && !params.get("space"); });
   const [call, setCall] = useState<{ channel: Channel; sessionId: string | null } | null>(null);
-  const face = useFaceSession(paired, language);
   const [facePicker, setFacePicker] = useState(false), [faceBusy, setFaceBusy] = useState(false);
   const [localFaceEnd, setLocalFaceEnd] = useState<{ id: string; action: string } | null>(null);
   const faceRequest = useRef<string | null>(null);
-  const currentFace = face.call?.id === localFaceEnd?.id ? null : face.call;
+  const currentFace = face?.call && face.call.id !== localFaceEnd?.id ? face.call : null;
   const [openStory, setOpenStory] = useState<Story | null>(null);
   // The couple's own character, shared by both; it floats under the top row once one of them has made it.
   const { character: mascot, refresh: refreshMascot, loaded: mascotLoaded } = useCoupleCharacter(paired);
@@ -540,15 +538,18 @@ ${text}` : text, target);
   // Failures resolve to null with their real error shown, so a failed turn never stops live voice.
   const sendPrivate = (text: string, itemId: string, spoken = false, photoIds: string[] = []) => {
     const diagnostic = photoIds.length ? null : import("../../operationDiagnostics").then(m => m.startOperation("private_reply")).catch(() => null);
-    setNotice(""); setQueued((items) => [...items.filter((item) => item.itemId !== itemId), { text, itemId }]);
+    const personId = threadRef.current;
+    const unsent = { text, itemId, personId, spoken, ...(photoIds.length ? { photoIds } : {}) };
+    setNotice(""); setQueued((items) => [...items.filter((item) => item.itemId !== itemId), unsent]);
     setFailed((items) => items.filter((item) => item.itemId !== itemId));
-    privateOutbox.add({ text, itemId, ...(photoIds.length ? { photoIds } : {}) });
+    privateOutbox.add(unsent);
     return enqueue("me", async () => {
       const controller = beginReply("me");
       try {
         const active = await ensureSession();
         controller.signal.throwIfAborted();
-        const result = await relationshipApi<{ session: Session }>(`/api/assistant/sessions/${active!.id}/${spoken ? "transcripts" : "messages"}`, { ...jsonBody({ text, itemId, ...(photoIds.length ? { photoIds } : {}) }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]) });
+        if (!active || (active.personId || null) !== personId) throw Object.assign(new Error("Private thread changed"), { code: "private_thread_changed" });
+        const result = await relationshipApi<{ session: Session }>(`/api/assistant/sessions/${active.id}/${spoken ? "transcripts" : "messages"}`, { ...jsonBody({ text, itemId, ...(photoIds.length ? { photoIds } : {}) }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]) });
         if (sessionRef.current?.id === result.session.id) current(result.session);
         void diagnostic?.then(span => {
           if (!span) return;
@@ -566,10 +567,13 @@ ${text}` : text, target);
       } catch (error) {
         void diagnostic?.then(span => controller.signal.aborted ? span?.report("cancelled") : span?.failure(error));
         if (controller.signal.aborted) { privateOutbox.remove(itemId); if (!spoken) keep(text, "me"); return null; }
-        const status = (error as ApiError).status;
-        if (!status || status === 429 || status >= 500) setFailed((items) => [...items.filter((item) => item.itemId !== itemId), { text, itemId, ...(photoIds.length ? { photoIds } : {}) }]);
-        else { privateOutbox.remove(itemId); keep(text, "me"); }
-        setNotice(errorText(error as ApiError)); return null;
+        const { code, status } = error as ApiError;
+        const failure = code === "ai_screening_unavailable" ? "help" : !status && code !== "private_thread_changed" ? "connection" : "manual";
+        const item = { ...unsent, failure } satisfies Unsent;
+        privateOutbox.add(item);
+        setFailed((items) => [...items.filter((entry) => entry.itemId !== itemId), item]);
+        if (code === "ai_daily_limit") setNotice(errorText(error as ApiError));
+        return null;
       } finally { endReply("me", controller); setQueued((items) => items.filter((item) => item.itemId !== itemId)); }
     });
   };
@@ -589,6 +593,7 @@ ${text}` : text, target);
         sharedOutbox.remove(itemId);
         setUnconfirmedShared((items) => items.filter((item) => item.itemId !== itemId));
         await loadTogether();
+        if (calling) window.dispatchEvent(new Event("toward-us:assistant-changed"));
         if (calling) window.dispatchEvent(new Event("toward-us:assistant-changed"));
         return true;
       } catch (error) {
@@ -610,7 +615,7 @@ ${text}` : text, target);
   const resend = useRef(() => {});
   resend.current = () => {
     if (navigator.onLine === false) return;
-    for (const item of failed) if (!queued.some((entry) => entry.itemId === item.itemId)) void sendPrivate(item.text, item.itemId, false, item.photoIds || []);
+    for (const item of failed) if ((item.personId ?? null) === threadRef.current && (!item.failure || item.failure === "connection") && !queued.some((entry) => entry.itemId === item.itemId)) void sendPrivate(item.text, item.itemId, item.spoken, item.photoIds);
     if (paired && !together?.readOnly && !pending.us) for (const item of unconfirmedShared) void deliverShared(item);
   };
   useEffect(() => {
@@ -679,7 +684,7 @@ ${text}` : text, target);
     try { const active = await ensureSession(); setCall({ channel: "me", sessionId: active?.id || null }); } catch (error) { setNotice((error as Error).message); }
   };
   const startFace = async (mode: FaceCall["mode"]) => {
-    if (faceBusy || faceActive(currentFace)) return;
+    if (!face || faceBusy || faceActive(currentFace)) return;
     keyboard.hide(); voice.stop(); setNotice(""); setFaceBusy(true);
     try {
       faceRequest.current ||= crypto.randomUUID();
@@ -689,7 +694,7 @@ ${text}` : text, target);
     finally { setFaceBusy(false); }
   };
   const actFace = async (action: string, fields?: Parameters<typeof facePost>[2]) => {
-    if (!currentFace) return;
+    if (!face || !currentFace) return;
     try { return await face.act(currentFace.id, action, fields); }
     catch (error) {
       if (action !== "end" || ((error as { code?: string }).code !== "network_unavailable" && (error as Error).name !== "TimeoutError" && !face.offlineAt)) throw error;
@@ -703,12 +708,12 @@ ${text}` : text, target);
     finally { setFaceBusy(false); }
   };
   useEffect(() => {
-    if (!localFaceEnd || face.offlineAt !== null) return;
+    if (!face || !localFaceEnd || face.offlineAt !== null) return;
     const send = () => { void face.act(localFaceEnd.id, localFaceEnd.action).then(() => setLocalFaceEnd(null)).catch(() => {}); };
     window.addEventListener("online", send);
     send();
     return () => window.removeEventListener("online", send);
-  }, [localFaceEnd, face.offlineAt, face.act]);
+  }, [localFaceEnd, face?.offlineAt, face?.act]);
   useEffect(() => {
     if (currentFace?.status === "ended" && currentFace.endedBy !== user.id) setNotice(currentFace.endedBy
       ? t("TA 结束了通话。", "Your partner ended the call.", "Tu pareja terminó la llamada.")
@@ -1017,7 +1022,13 @@ ${text}` : text, target);
       else setNotice(errorText(error as ApiError));
     } finally { if (request === voiceRequest.current) setStartingVoice(false); }
   };
-  const switchChannel = (next: Channel) => { if (next === channel || (next === "us" && usHidden)) return; keyboard.hide(); voice.stop(); setNotice(""); setRevising(false); setAttachments([]); if (next === "me") setUnreadMe(false); setChannel(next); };
+  const switchChannel = (next: Channel) => { if (next === channel || (next === "us" && usHidden && paired)) return; keyboard.hide(); voice.stop(); setNotice(""); setRevising(false); setAttachments([]); if (next === "me") setUnreadMe(false); setChannel(next); };
+  useEffect(() => {
+    if (joinedFaceId && currentFace?.id === joinedFaceId && currentFace.status === "active" && !usHidden) {
+      setDrawer(false); setCall(null); switchChannel("us");
+    }
+  }, [joinedFaceId, currentFace?.id, currentFace?.status, usHidden]);
+
   // The drawer is modal navigation: dismiss the keyboard and voice before it covers the conversation.
   const openDrawer = () => { keyboard.hide(); voice.stop(); setDrawer(true); };
   const open = (url: string) => { keyboard.hide(); voice.stop(); onOpen(url); };
@@ -1324,7 +1335,7 @@ ${text}` : text, target);
   };
   // Ourever's core (founder 11-08): "I don't know how to reply to her" — a reply coach that works alone, before any pairing.
   const replyCoach = <div className="reply-coach-entry" data-testid="reply-coach-entry"><strong>{t("帮我回 TA 的消息", "Help me reply to a message", "Ayúdame a responder un mensaje")}</strong><p>{t("粘贴 TA 发来的话，或者发一张聊天截图，Ourever 帮你看懂并写好回复。", "Paste what they sent or add a chat screenshot; Ourever helps you read it and write a reply.", "Pega lo que te escribió o añade una captura del chat; Ourever te ayuda a entenderlo y a responder.")}</p><div className="card-actions"><button type="button" className="card-primary" onClick={() => { setDraft(t("TA 刚发来：", "They just sent me: ", "Me acaba de escribir: "), "me"); composerRef.current?.querySelector("textarea")?.focus(); }} data-testid="reply-coach-paste"><ChatCircleDots size={18} />{t("粘贴 TA 的话", "Paste their message", "Pegar su mensaje")}</button><button type="button" onClick={() => { keyboard.hide(); fileRef.current?.click(); }} data-testid="empty-screenshot"><ImageSquare size={18} />{t("发截图", "Send a screenshot", "Enviar captura")}</button></div></div>;
-  const meEmpty = <section className="conversation-empty" data-testid="reply-coach-empty">{replyCoach}<h1>{salutation ? t(`${salutation}，最近哪件小事让你觉得被在乎？`, `${salutation}, when did you last feel cared for?`, `${salutation}, ¿cuándo sentiste por última vez que te cuidaban?`) : t("最近哪件小事让你觉得被在乎？", "When did you last feel cared for?", "¿Cuándo sentiste por última vez que te cuidaban?")}</h1><p>{t("把那一刻写在这里；即使伴侣加入，这段对话也只有你能看到。", "Write about that moment here. This conversation stays private when your partner joins.", "Escribe aquí sobre ese momento. Esta conversación seguirá siendo privada cuando se una tu pareja.")}</p></section>;
+  const meEmpty = <section className="conversation-empty" data-testid="reply-coach-empty">{replyCoach}{paired && <><h1>{salutation ? t(`${salutation}，最近哪件小事让你觉得被在乎？`, `${salutation}, when did you last feel cared for?`, `${salutation}, ¿cuándo sentiste por última vez que te cuidaban?`) : t("最近哪件小事让你觉得被在乎？", "When did you last feel cared for?", "¿Cuándo sentiste por última vez que te cuidaban?")}</h1><p>{t("把那一刻写在这里；即使伴侣加入，这段对话也只有你能看到。", "Write about that moment here. This conversation stays private when your partner joins.", "Escribe aquí sobre ese momento. Esta conversación seguirá siendo privada cuando se una tu pareja.")}</p></>}</section>;
   const usEmpty = <section className="conversation-empty"><h1>{t(`和${partnerName}聊天`, `Chat with ${partnerName}`, `Habla con ${partnerName}`)}</h1><p>{t("你们俩都能看到这里的消息。", "You can both see messages here.", "Ambos pueden ver los mensajes aquí.")}</p><button type="button" className="conversation-empty-link" onClick={() => composerRef.current?.querySelector("textarea")?.focus()}>{t("写第一条消息", "Write the first message", "Escribir el primer mensaje")}</button></section>;
   const formerUs = former && former.reason !== "left" && !paired && <section className="former-us" data-testid="former-us">
     <button type="button" className="conversation-earlier" onClick={() => setFormerOpen(!formerOpen)} aria-expanded={formerOpen}><ClockCounterClockwise size={16} />{formerOpen ? t("收起以前的聊天", "Hide earlier chat", "Ocultar el chat anterior") : t(`你和${former.name || "TA"}以前的聊天（只读）`, `Your chat with ${former.name || "your partner"} (read-only)`, `Tu chat con ${former.name || "tu pareja"} (solo lectura)`)}</button>
@@ -1354,9 +1365,11 @@ ${text}` : text, target);
   const openQuestion = openQuestionId ? sharedMessages.find((message) => message.id === openQuestionId) : null;
   const hasOlder = Boolean(paired && together) && (older ? older.more : (together?.conversation.archived?.messages || 0) > 0);
   const wantIdeas = !started;
+  const failedHere = failed.filter((item) => (item.personId ?? null) === thread);
+  const queuedHere = queued.filter((item) => (item.personId ?? null) === thread);
   const emptyPrivateChat = channel === "me" && (session || (!thread && noSavedSession))
-    && !privateMessages.length && !session?.earlierPages && !queued.length && !failed.length && !waitingMe;
-  const showStarters = emptyPrivateChat && !draft.trim() && !attachments.length && !voice.listening;
+    && !privateMessages.length && !session?.earlierPages && !queuedHere.length && !failedHere.length && !waitingMe;
+  const showStarters = paired && emptyPrivateChat && !draft.trim() && !attachments.length && !voice.listening;
   // Typing, talking or sending anything (a photo included) is starting to use the app.
   useEffect(() => { if (draft.trim() || voice.listening || queued.length) setStarted(true); }, [Boolean(draft.trim()), voice.listening, queued.length]);
   const showNudge = channel === "us" && paired && wantIdeas && !draft.trim() && !voice.listening && !readOnly && Boolean(nudge);
@@ -1371,7 +1384,7 @@ ${text}` : text, target);
   const draftCard = channel === "us" && paired && together?.conversation.draftAgreement && !pendingAgreement && !together.readOnly ? together.conversation.draftAgreement : null;
   const extrasIn = !paired || mascotLoaded;
   if (!shown.current && (firstLook.cap || firstLook.session && firstLook.together && (extrasIn || firstLook.grace))) shown.current = true;
-  const conversationVisible = shown.current;
+  const conversationVisible = !paired || shown.current;
   const currentThread = channel === "me" ? thread : null;
   const latestOwn = liveMessages.filter(line => line.role === "member" && !line.removedAt && line.actorUserId === user.id).at(-1);
   const incoming = liveMessages.filter(line => line.role === "member" && !line.removedAt && line.actorUserId !== user.id).at(-1);
@@ -1421,7 +1434,7 @@ ${text}` : text, target);
 
   // The very first open on a phone (nothing kept yet): the conversation's frame at once, with quiet placeholder lines
   // where messages arrive, instead of a page of "正在打开对话…" (founder 11-26: even a first download opens instantly).
-  if (channel === "us" && currentFace?.status === "active" && !call) return <div className="paper-screen conversation-home" data-feedback-view="call" data-layer-open="">
+  if (face && (channel === "us" || (currentFace && joinedFaceId === currentFace.id)) && currentFace?.status === "active" && !call) return <div className="paper-screen conversation-home" data-feedback-view="call" data-layer-open="">
     <FaceLivePanel key={currentFace.id} call={currentFace} language={language} userId={user.id} offlineAt={face.offlineAt} onAction={actFace} onReconnect={face.refresh} />
   </div>;
   if (!conversationVisible) return <div className="paper-screen conversation-home conversation-skeleton" aria-busy="true" data-testid="booting">
@@ -1441,30 +1454,33 @@ ${text}` : text, target);
       {/* One row: menu, the two channels, and a live voice call with Ourever (privately in Just me, for everyone in the room in Us). */}
       <div className="conversation-topline">
         <button className="conversation-menu" onClick={openDrawer} aria-label={t("打开菜单", "Open menu", "Abrir menú")} aria-expanded={drawer} data-testid="open-drawer"><List size={24} /></button>
-        {usHidden ? <div className="conversation-segments single"><button type="button" className="active" aria-current="page"><LockKey size={17} />{t("只有我", "Just me", "Solo yo")}</button></div> : <div className="conversation-segments" role={peopleLink ? "group" : "tablist"} aria-label={t("对话频道", "Conversation channel", "Canal de conversación")}>
+        {usHidden ? <div className="conversation-segments single"><button type="button" className="active" aria-current="page"><LockKey size={17} />{t("只有我", "Just me", "Solo yo")}</button></div> : <div className={`conversation-segments${peopleLink ? " has-people-tab" : ""}`} role={peopleLink ? "group" : "tablist"} aria-label={t("对话频道", "Conversation channel", "Canal de conversación")}>
           <button type="button" role={peopleLink ? undefined : "tab"} aria-selected={peopleLink ? undefined : channel === "me"} aria-current={peopleLink && channel === "me" ? "page" : undefined} className={channel === "me" ? "active" : ""} onClick={() => switchChannel("me")}><LockKey size={17} />{t("只有我", "Just me", "Solo yo")}{unreadMe && <i className="tab-dot" aria-label={t("有新消息", "New message", "Mensaje nuevo")} />}</button>
-          {peopleLink ? <button type="button" onClick={() => open("/?view=people")} data-testid="tab-people"><UsersThree size={17} />{t("在了解的人", "People", "Personas")}</button> : <button role="tab" aria-selected={channel === "us"} className={channel === "us" ? "active" : ""} onClick={() => switchChannel("us")}><UsersThree size={17} />{t("我们俩", "Us", "Nosotros")}{stage === "chosen" && peopleState.chosen && <small className="tab-sub">{t(` · 邀请${plainName(peopleState.chosen.name)}`, ` · invite ${plainName(peopleState.chosen.name)}`, ` · invitar`)}</small>}{unreadUs && <i className="tab-dot" aria-label={t("有新消息", "New message", "Mensaje nuevo")} />}</button>}
+          {peopleLink ? <button type="button" onClick={() => open("/?view=people")} data-testid="tab-people"><UsersThree size={17} /><span>{t("在了解的人", "People", "Personas")}</span></button> : <button role="tab" aria-selected={channel === "us"} className={channel === "us" ? "active" : ""} onClick={() => switchChannel("us")}><UsersThree size={17} />{t("我们俩", "Us", "Nosotros")}{stage === "chosen" && peopleState.chosen && <small className="tab-sub">{t(` · 邀请${plainName(peopleState.chosen.name)}`, ` · invite ${plainName(peopleState.chosen.name)}`, ` · invitar`)}</small>}{unreadUs && <i className="tab-dot" aria-label={t("有新消息", "New message", "Mensaje nuevo")} />}</button>}
         </div>}
         {channel === "us" && paired && <button className="conversation-call conversation-heart" onClick={() => void missYou()} aria-label={t("想你了", "Thinking of you", "Pienso en ti")} title={t("想你了", "Thinking of you", "Pienso en ti")} data-testid="miss-you"><Heart size={22} weight="fill" /></button>}
         {recall.dateButton}
-        <button className="conversation-call" onClick={() => void startCall()} disabled={Boolean(call) || (channel === "us" && (!paired || faceActive(currentFace)))} aria-label={channel === "us" ? faceTitle(language) : t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} title={channel === "us" ? faceTitle(language) : t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} data-testid="start-call"><Phone size={22} /></button>
+        <button className="conversation-call" onClick={() => void startCall()} disabled={Boolean(call) || (channel === "us" && (!paired || !face || faceActive(currentFace)))} aria-label={channel === "us" ? faceTitle(language) : t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} title={channel === "us" ? faceTitle(language) : t("和 Ourever 通话", "Call Ourever", "Llamar a Ourever")} data-testid="start-call"><Phone size={22} /></button>
       </div>
       {channel === "me" && stage !== "together" && <PeopleRow language={language} people={people} current={thread} unread={people.filter((item) => item.id !== thread && item.thread?.lastFrom === "assistant" && item.thread.updatedAt > (seen[item.id] || "")).map((item) => item.id)} brainUnread={brainUnread} onBrain={() => openThread(null)} onOpen={(item) => openThread(item.id)} onAdd={() => fileRef.current?.click()} />}
-      {channel === "me" && !paired && !inviteBarHidden && <InviteBar state={invitation} onEnterCode={enterPartnerCode} onDismiss={hideInviteBar} />}
+
       {channel === "me" && askName && user.nameSet === false && <NamePrompt userId={user.id} language={language} onHide={() => setAskName(false)} onSaved={() => accessChanged.current()} />}
       {former?.reason === "left" && !former.seen && !paired && <p className="partner-joined" role="status" data-testid="partner-left-notice">{t(`${former.name || "对方"}结束了你们的共同空间。你在“只有我”里的私人对话仍然只属于你。`, `${former.name || "Your partner"} ended your shared space. Your private chats in Just me are still yours alone.`, `${former.name || "Tu pareja"} cerró su espacio compartido. Tus chats privados en Solo yo siguen siendo solo tuyos.`)}<button type="button" onClick={seeFormer}>{t("知道了", "OK", "Entendido")}</button></p>}
       {former && former.reason !== "left" && !former.seen && !paired && <p className="partner-joined" role="status" data-testid="former-notice">{t(`${former.name || "TA"}删除了账号。你们以前在“我们俩”的聊天记录会在这里保留，只能查看。`, `${former.name || "Your partner"} deleted their account. Your shared history in Us is kept here, read-only.`, `${former.name || "Tu pareja"} borró su cuenta. Su historial compartido en Nosotros se conserva aquí, solo para leer.`)}<button type="button" onClick={() => { seeFormer(); if (!usHidden) { switchChannel("us"); setFormerOpen(true); } }}>{t("查看", "View", "Ver")}</button><button type="button" onClick={seeFormer}>{t("知道了", "OK", "Entendido")}</button></p>}
       {welcomePartner && <p className="partner-joined" role="status" data-testid="partner-joined"><Heart size={18} weight="fill" aria-hidden="true" />{t("你的伴侣加入了，你们的共同空间已开启。", "Your partner joined. Welcome to your shared space.", "Tu pareja se ha unido. Este es su espacio compartido.")}{channel === "me" && !usHidden && <button type="button" disabled={!!attachments.length || voiceActive || !!call} onClick={() => switchChannel("us")}>{t("打开我们俩", "Open Us", "Abrir Nosotros")}</button>}</p>}
       {channel === "me" && thread && (() => { const about = people.find((item) => item.id === thread); return about ? <div className="thread-bar" data-testid="thread-bar"><span>{t(`只聊${plainName(about.name)}`, `Just about ${plainName(about.name)}`, `Solo sobre ${plainName(about.name)}`)}</span><button type="button" onClick={() => open(`/?view=people&person=${encodeURIComponent(about.id)}`)}>{t("完整档案", "Full page", "Ficha")}</button></div> : null; })()}
       {channel === "us" && paired && together && (() => { const partner = together.members.find((member) => member.id !== user.id); return partner ? <DistanceBar language={language} partnerName={partner.name || t("TA", "Your partner", "Tu pareja")} partnerZone={together.conversation.zones?.[partner.id] || null} daily={readOnly ? undefined : dailyChip} nextMeeting={together.nextMeeting || null} care={Boolean(together.care)} onInteract={() => { keyboard.hide(); setInteraction("touch"); }} /> : null; })()}
+      {channel === "us" && paired && pairing.role === "B" && <UsPrivacyIntro key={pairing.id} language={language} relationshipId={pairing.id} />}
       {recall.controls}
     </header>
     <FaceModePicker language={language} open={facePicker} busy={faceBusy} onOpenChange={setFacePicker} onChoose={(mode) => void startFace(mode)} onVoiceCall={() => {
       setFacePicker(false);
       setCall({ channel: "us", sessionId: null });
     }} />
-    {channel === "us" && currentFace?.status === "ringing" && <FaceInvitation call={currentFace} language={language} userId={user.id} busy={faceBusy} onAction={(action) => void answerFace(action)} />}
-    {channel === "me" && !usHidden && faceActive(currentFace) && <button className="face-plain" type="button" onClick={() => switchChannel("us")} data-testid="face-back-to-us">{currentFace?.status === "ringing" ? t("我们俩有一通邀请", "Call invitation in Us", "Hay una invitación en Nosotros") : t("回到当面说开", "Return to Talk It Through", "Volver a Hablemos cara a cara")}</button>}
+    {currentFace?.status === "ringing" && currentFace.inviterId === user.id && <FaceInvitation call={currentFace} language={language} userId={user.id} busy={faceBusy} onAction={(action) => void answerFace(action)} />}
+    {channel === "me" && !usHidden && currentFace?.status === "active" && <button className="face-plain" type="button" onClick={() => switchChannel("us")} data-testid="face-back-to-us">{t("回到当面说开", "Return to Talk It Through", "Volver a Hablemos cara a cara")}</button>}
+    <CrisisHelp language={language} open={crisisHelp} onOpenChange={setCrisisHelp} />
+    {!aiOff && <AllowanceNotice userId={user.id} language={language} visible={channel === "me" || paired} />}
     {localFaceEnd && <p className="face-note" role="status">{t("本机通话已结束，恢复连接后会同步。", "You left this call. It will sync when you're back online.", "Saliste de la llamada. Se sincronizará al recuperar la conexión.")}</p>}
     <div className="conversation-stream"><MobileScroll className="conversation-scroll"><main ref={conversationContent} className={`conversation-thread${channel === "me" && emptyPrivateChat && !aiOff ? " has-reply-coach" : ""}`} aria-live="polite">{recall.active ? recall.history : <>
       {channel === "me" ? <>{session && (session.earlierPages || 0) > shownEarlier.page && <button type="button" className="conversation-earlier" disabled={loadingEarlierMe} onClick={() => void loadEarlierMe()} data-testid="earlier-me">{loadingEarlierMe ? t("正在找…", "Loading…", "Cargando…") : t("更早的消息", "Earlier messages", "Mensajes anteriores")}</button>}{sessionLoadFailed && !session && <div role="alert" className="conversation-retry"><span>{t("暂时无法打开私人对话。", "Your private conversation couldn’t load.", "No se pudo abrir tu conversación privada.")}</span><button onClick={() => setLoadAttempt(n => n + 1)}>{t("重试", "Retry", "Reintentar")}</button></div>}{emptyPrivateChat && !aiOff && meEmpty}{privateMessages.map((message, index) => {
@@ -1496,7 +1512,19 @@ ${text}` : text, target);
           <OlderWindow count={olderMessages.length} keyOf={(index) => sharedMessages[index]?.id || String(index)} render={(start, end) => sharedMessages.slice(start, end).map((message, offset) => sharedMessage(message, start + offset))} /><div ref={olderRef} className="conversation-seam" aria-hidden="true" />{sharedMessages.slice(olderMessages.length).map((message, index) => sharedMessage(message, index + olderMessages.length))}
           {draftCard && <article className="conversation-card draft-card" data-testid="agreement-draft"><header><ChatCircleDots size={16} />{t("Ourever 起草的约定", "Agreement drafted by Ourever", "Acuerdo redactado por Ourever")}</header><strong>{draftCard.title}</strong><p>{draftCard.summary}</p><ol>{draftCard.terms.map((term) => <li key={term}>{term}</li>)}</ol>{!!draftCard.unresolvedPoints?.length && <div className="agreement-open"><small>{t("还没定的", "Still open", "Pendiente")}</small><ul>{draftCard.unresolvedPoints.map((point, index) => <li key={index}>{point}</li>)}</ul></div>}<small>{t("发出后，你们俩都要批准同一版本才生效。", "Once sent, it takes effect only when both of you approve the same version.", "Una vez enviado, solo entra en vigor cuando ambos aprueben la misma versión.")}</small><div className="card-actions"><button className="card-primary" disabled={busy} onClick={() => void draftAgreement()}>{t("发给你们俩批准", "Send for both to approve", "Enviar para que ambos aprueben")}</button></div></article>}
         </>}
-      {channel === "me" && queued.map((item) => <article key={item.itemId} className="conversation-message from-me is-sending"><p dir="auto">{item.text}</p></article>)}
+      {channel === "me" && queuedHere.map((item) => <article key={item.itemId} className="conversation-message from-me is-sending"><p dir="auto">{item.text}</p></article>)}
+      {channel === "me" && failedHere.map((item) => <div key={item.itemId} className="conversation-turn from-me private-failed" data-testid="private-retry">
+        <article className="conversation-message from-me">{!!item.photoIds?.length && <Photos ids={item.photoIds} language={language} />}{item.text && <p dir="auto">{item.text}</p>}</article>
+        <div className="private-failed-actions">
+          <small>{t("没发出去", "Not sent", "No se envió")} ·</small>
+          <button type="button" onClick={() => void sendPrivate(item.text, item.itemId, item.spoken, item.photoIds)}>{t("重试", "Retry", "Reintentar")}</button>
+          <button type="button" onClick={() => discardPrivate(item.itemId)}>{t("删除", "Delete", "Eliminar")}</button>
+        </div>
+        {item.failure === "help" && <div className="private-failed-help">
+          <p>{t("如果你现在需要支持，可以联系危机援助。", "If you need support right now, crisis help is available.", "Si necesitas apoyo ahora, puedes contactar con un servicio de ayuda en crisis.")}</p>
+          <button type="button" onClick={() => setCrisisHelp(true)}>{crisisHelpTitle(language)}</button>
+        </div>}
+      </div>)}
       {working && <AgentTyping activity={working} language={language} inUs={channel === "us"} />}
       {channel === "us" && voicePreview && !dictating && <article className={`conversation-message ${talkTogether && speaker === "partner" ? "from-partner" : "from-me"}`} aria-live="off">
         <span>{t("未发送", "Unsent", "Sin enviar")}</span>
@@ -1522,7 +1550,7 @@ ${text}` : text, target);
     </footer>}
     {!recall.active && !call && !(channel === "us" && !paired) && !(aiOff && channel === "me") && <footer className="conversation-composer" ref={composerRef}>
       {notice && <p className="conversation-notice" role="alert">{notice}</p>}
-      {channel === "me" && failed.map((item) => <div key={item.itemId} className="conversation-retry" data-testid="private-retry"><span>{t("这句话还没确认送达。", "This message was not confirmed.", "Este mensaje no se confirmó.")} <q>{item.text}</q></span><span className="conversation-retry-actions"><button type="button" onClick={() => discardPrivate(item.itemId)}>{t("删除", "Delete", "Eliminar")}</button><button type="button" disabled={queued.some((entry) => entry.itemId === item.itemId)} onClick={() => void sendPrivate(item.text, item.itemId, false, item.photoIds || [])}>{t("重试", "Retry", "Reintentar")}</button></span></div>)}
+
       {channel === "us" && unconfirmedShared.map((item) => <div key={item.itemId} className="conversation-retry shared-retry" role="status">
         <span><strong>{item.recipient === "assistant" ? t("还没送到 Ourever", "Not sent to Ourever yet", "Aún no enviado a Ourever") : t(`还没送到${partnerName}`, `Not delivered to ${partnerName} yet`, `Aún no entregado a ${partnerName}`)}</strong>
           {item.text && <span>{item.text}</span>}{item.photoIds.length > 0 && <small>{t(`照片：${item.photoIds.length}`, `Photos: ${item.photoIds.length}`, `Fotos: ${item.photoIds.length}`)}</small>}</span>
@@ -1612,7 +1640,7 @@ ${text}` : text, target);
         keyboard.hide(); closePlayTogether(); switchChannel("us"); setAskAgent(true);
         setDraft((current) => current.trim() ? `${current}\n\n${prompt}` : prompt, "us");
       }} /></Suspense>}
-    {drawer && <ConversationDrawer user={user} paired={paired} language={language} data={drawerData} onData={setDrawerData} onPet={together?.pet ? () => { setDrawer(false); openPetRoom(); } : undefined} onClose={() => setDrawer(false)} onOpen={(url) => { setDrawer(false); open(url); }} onInvite={() => { setDrawer(false); if (usHidden) invitation.primaryAction(); else switchChannel("us"); }} onPrivacy={() => { setDrawer(false); onPrivacy(); }} onProfile={() => { setDrawer(false); keyboard.hide(); onPrivacy("profile"); }} onGame={() => { setDrawer(false); openGames(); }} onShare={() => { setDrawer(false); keyboard.hide(); onPrivacy("referrals"); }} onFeedback={() => { setDrawer(false); onFeedback(channel === "us" ? "conversation-us" : "conversation-me"); }} />}
+    {drawer && <ConversationDrawer user={user} paired={paired} language={language} data={drawerData} onData={setDrawerData} onPet={together?.pet ? () => { setDrawer(false); openPetRoom(); } : undefined} onClose={() => setDrawer(false)} onOpen={(url) => { setDrawer(false); open(url); }} onInvite={() => { setDrawer(false); switchChannel("us"); }} onPrivacy={() => { setDrawer(false); onPrivacy(); }} onProfile={() => { setDrawer(false); keyboard.hide(); onPrivacy("profile"); }} onGame={() => { setDrawer(false); openGames(); }} onShare={() => { setDrawer(false); keyboard.hide(); onPrivacy("referrals"); }} onFeedback={() => { setDrawer(false); onFeedback(channel === "us" ? "conversation-us" : "conversation-me"); }} />}
   </div>;
 }
 
@@ -1653,8 +1681,8 @@ function ConversationDrawer({ user, paired, language, data, onData, onPet, onClo
   // Agreements live at the top of Coming up (founder 11-06), so one waiting for approval shows as Coming up's badge.
   const upcoming: DrawerItem = { key: "upcoming", icon: <CalendarBlank size={22} />, label: t("即将到来", "Coming up", "Próximamente"), badge: home?.pending, onClick: () => onOpen("/?view=upcoming") };
   const fixed: DrawerItem[] = paired ? [upcoming, moments] : [
-    { key: "invite", icon: <UserPlus size={22} />, label: t("邀请 TA 一起来", "Invite your partner", "Invita a tu pareja"), onClick: onInvite },
     { key: "upcoming", icon: <CalendarBlank size={22} />, label: t("即将到来", "Coming up", "Próximamente"), onClick: () => onOpen("/?view=reminders") },
+    { key: "invite", icon: <UserPlus size={22} />, label: t("邀请 TA 一起来", "Invite your partner", "Invita a tu pareja"), onClick: onInvite },
   ];
   const games: DrawerItem = { key: "games", icon: <GameController size={22} />, label: t("小游戏", "Little games", "Juegos"), onClick: onGame };
   if (!paired) fixed.push(games);

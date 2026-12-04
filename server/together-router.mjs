@@ -1,4 +1,5 @@
 import { eitherWord, nameOr } from "./display-name.mjs";
+import { personalizeFaceInvites } from "./face2face-records.mjs";
 import { requireAiPermission } from "./ai-permission.mjs";
 import { withChatRequest, chatSignal, regenerateChatReply } from "./chat-response.mjs";
 import express from "express";
@@ -89,7 +90,9 @@ export function createTogetherRouter({ store, mediator, emit = () => {}, activit
     // The next time they meet (a "meetup" date Pinky kept), counted down in Us and on Coming up.
     const day = (() => { try { return new Date().toLocaleDateString("en-CA", { timeZone: validZone(req.query?.timezone) ? req.query.timezone : "UTC" }); } catch { return new Date().toISOString().slice(0, 10); } })();
     const meetup = (snapshot.milestones || []).filter((item) => item.relationshipId === relationshipId && item.type === "meetup" && !item.archivedAt && typeof item.date === "string" && item.date >= day).sort((a, b) => a.date.localeCompare(b.date))[0];
-    res.json({ conversation: projectRecord(conversation, userId), pendingAgreement, revisableFaceAgreements, activeAgreements, openCommitments, readOnly: !writable(context), nextMeeting: meetup ? { id: meetup.id, date: meetup.date, title: meetup.title } : null, care: await careNoteFor(store, userId, day).catch(() => null), pet, members: context.members.map((member) => ({ id: member.userId, name: member.user.name, role: member.role })) });
+    const view = projectRecord(conversation, userId);
+    view.messages = await personalizeFaceInvites(store, userId, view.messages);
+    res.json({ conversation: view, pendingAgreement, revisableFaceAgreements, activeAgreements, openCommitments, readOnly: !writable(context), nextMeeting: meetup ? { id: meetup.id, date: meetup.date, title: meetup.title } : null, care: await careNoteFor(store, userId, day).catch(() => null), pet, members: context.members.map((member) => ({ id: member.userId, name: member.user.name, role: member.role })) });
   });
 
   // "更早的消息": a page of what came before the message `before` (the oldest one the App holds), from the working set and
@@ -97,7 +100,8 @@ export function createTogetherRouter({ store, mediator, emit = () => {}, activit
   router.get("/together/history", async (req, res) => {
     const userId = req.auth.user.id, context = await pairing(req);
     const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query?.limit || ""), 10) || 50));
-    res.json(await olderTogetherMessages(store, { relationshipId: context.relationship.id, userId, before: clean(String(req.query?.before || ""), 80), limit }));
+    const page = await olderTogetherMessages(store, { relationshipId: context.relationship.id, userId, before: clean(String(req.query?.before || ""), 80), limit });
+    res.json({ ...page, messages: await personalizeFaceInvites(store, userId, page.messages) });
   });
   router.get("/together/locate", async (req, res) => {
     const context = await pairing(req);

@@ -26,7 +26,8 @@ type Options = {
   onEnd: (rows: CaptionRow[]) => void;
   face?: {
     speaker: () => string;
-    speaking: (speakerId: string) => void;
+    speaking: (speakerId: string, started: boolean) => void;
+    playback: (playing: boolean) => void;
     label: (speakerId: string) => string;
     caption: (id: string, speakerId: string | null, text: string) => void;
   };
@@ -133,7 +134,7 @@ export class LiveCall {
       if (event.type === "input_audio_buffer.speech_started" && id) {
         const speaker = this.options.face.speaker();
         this.speakers.set(id, speaker);
-        this.options.face.speaking(speaker);
+        this.options.face.speaking(speaker, true);
       }
       if (event.type === "conversation.item.input_audio_transcription.completed" && id) {
         const speaker = this.speakers.get(id);
@@ -143,6 +144,12 @@ export class LiveCall {
           this.faceText(speaker, event.transcript, id);
         }
       }
+      if (event.type === "input_audio_buffer.speech_stopped" && id) {
+        const speaker = this.speakers.get(id);
+        if (speaker) this.options.face.speaking(speaker, false);
+      }
+      if (event.type === "output_audio_buffer.started") this.options.face.playback(true);
+      if (event.type === "output_audio_buffer.stopped" || event.type === "output_audio_buffer.cleared") this.options.face.playback(false);
       if (event.type === "response.output_audio_transcript.done" && id && event.transcript?.trim()) this.options.face.caption(id, null, event.transcript);
       if (event.type === "response.done") { this.responding = false; this.responseRequest = ""; this.options.onTask(0); this.faceRespond(); }
       return;

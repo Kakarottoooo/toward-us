@@ -45,10 +45,16 @@ export function MembershipPage({ language, userId, partnerName, onInvite }: { la
     try { await relationshipApi("/api/membership/redeem", jsonBody({ code, language })); forgetBetaCode(); setCode(""); await load(); setNotice(t("内测码已用上，谢谢你们来试 Ourever！", "Beta code applied. Thanks for trying Ourever!", "Código aplicado. ¡Gracias por probar Ourever!")); }
     catch (error) { setNotice((error as Error).message); } finally { setBusy(""); }
   };
-  const [remaining, setRemaining] = useState<number | null>(null);
-  const load = async () => { try {
-    if (ios) setRemaining((await relationshipApi<{ remaining: number }>("/api/membership/allowance")).remaining);
-    setData(await relationshipApi<Membership>("/api/membership")); } catch (error) { setNotice((error as Error).message); } };
+  const [allowance, setAllowance] = useState<{ remaining: number; limits: Record<"free" | "member", { person: number; couple: number }> } | null>(null);
+  const load = async () => {
+    try {
+      const [membership, budget] = await Promise.all([
+        relationshipApi<Membership>("/api/membership"),
+        relationshipApi<NonNullable<typeof allowance>>("/api/membership/allowance"),
+      ]);
+      setData(membership); setAllowance(budget);
+    } catch (error) { setNotice((error as Error).message); }
+  };
   useEffect(() => { void load(); }, []);
   useEffect(() => { if (!store) return; void store.products({ ids: Object.values(APPLE_IDS) }).then(({ products }) => setApple(Object.fromEntries(products.map((item) => [item.id, item.displayPrice])))).catch(() => {}); }, []);
   useEffect(() => { if (new URLSearchParams(location.search).get("paid") === "1") { setNotice(t("付款成功，正在开通，可能要等几秒。", "Payment received. Turning it on; this can take a few seconds.", "Pago recibido. Activándolo; puede tardar unos segundos.")); const timer = window.setTimeout(() => void load(), 4000); return () => window.clearTimeout(timer); } }, []);
@@ -82,10 +88,16 @@ export function MembershipPage({ language, userId, partnerName, onInvite }: { la
   if (!data) return <p className="membership-loading">{notice ? <>{notice} <button type="button" onClick={() => void load()}>{t("重试", "Retry", "Reintentar")}</button></> : t("正在读取…", "Loading…", "Cargando…")}</p>;
   const member = data.plan === "member", mine = data.paidBy === userId;
   const until = data.until ? new Date(data.until).toLocaleDateString(language === "zh" ? "zh-CN" : language, { year: "numeric", month: "short", day: "numeric" }) : "";
+  const free = allowance?.limits.free, paid = allowance?.limits.member;
+  const dailyLimits = free && paid && <p data-testid="membership-ai-limits">{t(
+    `每天的互动 AI 额度：免费版每人 ${free.person} 次、配对共 ${free.couple} 次。会员每人 ${paid.person} 次、配对共 ${paid.couple} 次。每天 UTC 零点重置。`,
+    `Daily AI interactions: Free gives ${free.person} per person and ${free.couple} total if paired. Membership gives ${paid.person} per person and ${paid.couple} total if paired. Resets at midnight UTC.`,
+    `Interacciones diarias con la IA: el plan gratis da ${free.person} por persona y ${free.couple} en total por pareja. La membresía da ${paid.person} por persona y ${paid.couple} en total por pareja. Se renuevan a medianoche UTC.`)}</p>;
   if (ios) return <section className="membership membership-hero" data-testid="membership-page">
     <h2>{member ? t("当前会员", "Active membership", "Membresía activa") : t("免费版", "Free plan", "Plan gratuito")}</h2>
     {member && until && <p>{t(`有效至 ${until}`, `Active through ${until}`, `Vigente hasta el ${until}`)}</p>}
-    <p>{t(`今日互动 AI 调用剩余 ${remaining} 次（UTC 零点重置）。`, `${remaining} interactive AI calls left today. Resets at midnight UTC.`, `Quedan ${remaining} llamadas de IA interactivas hoy. Se renuevan a medianoche UTC.`)}</p>
+    {allowance && <p>{t(`今天还可使用 ${allowance.remaining} 次 AI 互动。`, `AI interactions left today: ${allowance.remaining}.`, `Interacciones con la IA restantes hoy: ${allowance.remaining}.`)}</p>}
+    {dailyLimits}
     <button type="button" className="card-primary" onClick={onInvite}>{t("邀请好友获得会员天数", "Invite a friend to earn membership days", "Invita a alguien para ganar días de membresía")}</button>
   </section>;
   const price = (plan: "monthly" | "yearly") => apple[APPLE_IDS[plan]] || dollars(data.prices[plan].usd);
@@ -106,6 +118,7 @@ export function MembershipPage({ language, userId, partnerName, onInvite }: { la
             : t(`由${partnerName || "TA"}开通，到 ${until}。`, `${partnerName || "Your partner"} pays for it; until ${until}.`, `Lo paga ${partnerName || "tu pareja"}; hasta ${until}.`)
         : t("现在是免费版，所有功能都能用，只是每天 Ourever 的回复少一些。", "You're on the free plan: every feature works, with fewer Ourever replies each day.", "Estás en el plan gratis: todo funciona, con menos respuestas de Ourever cada día.")}</p>
     </section>
+    {dailyLimits}
     <ul className="membership-perks">{perks.map((perk) => <li key={perk}><Check size={16} weight="bold" />{perk}</li>)}</ul>
     {!member && <div className="membership-plans">
       <button type="button" className="membership-plan featured" disabled={!canPay || Boolean(busy)} onClick={() => void buy("yearly")} data-testid="buy-yearly"><span className="membership-badge"><Sparkle size={12} weight="fill" />{t("省一半", "Save 50%", "Ahorra 50%")}</span><strong>{t("按年", "Yearly", "Anual")}</strong><span>{price("yearly")}{t(" / 年", " / year", " / año")}</span></button>

@@ -1,12 +1,13 @@
 import { ReportReply } from "./features/feedback/ReportReply";
+import { LanguageSwitch } from "./EntryWelcome";
 import { AI_NOTICE_VERSION } from "./features/privacy/AiConsent";
 import {
-  ArrowLeft, ArrowRight, CheckCircle, Copy, DeviceMobile, HandHeart, LinkSimple, LockKey,
+  ArrowLeft, ArrowRight, ChatCircleText, CheckCircle, Copy, DeviceMobile, HandHeart, LinkSimple, LockKey,
   Microphone, Minus, PaperPlaneRight, QrCode, Sparkle, StopCircle, UsersThree, WarningCircle, Waveform,
 } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { KeyboardInput, KeyboardTextarea, MobileScroll, useKeyboard } from "./mobile";
-import { apiErrorText, brandLabel, currentLanguage, initialLanguage, initialOf, languageTag, languages, localized, pageTitle, type Language } from "./i18n";
+import { apiErrorText, brandLabel, currentLanguage, initialLanguage, initialOf, languageTag, localized, pageTitle, type Language } from "./i18n";
 import { usePanelSplit } from "./usePanelSplit";
 import { useRealtimeTranscription } from "./useRealtimeTranscription";
 import "./demo.css";
@@ -39,7 +40,7 @@ type Health = { ok: boolean; aiReady: boolean; model: string };
 
 const words = {
   zh: {
-    back: "返回", send: "发送", quick: "快速体验", entryTitle: "在争执之外，我们仍然选择对方。", choose: "选择进入方式",
+    back: "返回", send: "发送", quick: "快速体验", entryTitle: "在争执之外，\n我们仍然选择对方。", choose: "选择进入方式",
     shared: "共用一台手机", sharedHint: "一起使用，简单快捷", remote: "各用一台手机", remoteHint: "扫码加入，更私密",
     privacy: "原始录音不保存。临时转录与分析将在一小时后自动删除。", yourName: "你的称呼", partnerName: "对方的称呼", yourNamePlaceholder: "输入你的称呼", partnerNamePlaceholder: "输入对方称呼",
     create: "创建临时房间", joinTitle: "加入这次体验", joinHint: "输入称呼后，你将作为第二位参与者加入。", join: "加入房间",
@@ -164,9 +165,8 @@ export default function DemoFlow() {
 
 function DemoEntry(props: { language: Language; mode: RoomMode; nameA: string; nameB: string; notice: string; busy: boolean; t: typeof words.zh; onLanguage: (language: Language) => void; onMode: (mode: RoomMode) => void; onNameA: (value: string) => void; onNameB: (value: string) => void; onCreate: () => void; onExit: () => void }) {
   const { language, mode, nameA, nameB, notice, busy, t, onLanguage, onMode, onNameA, onNameB, onCreate, onExit } = props;
-  return <MobileScroll className="paper-screen demo-screen demo-entry" data-testid="demo-entry"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} />
-    <div className="demo-red-rail" /><div className="demo-blue-rail" />
-    <main className="demo-entry-content"><div className={`demo-vertical-statement ${language === "zh" ? "" : "english"}`}><h1>{t.entryTitle}</h1><PauseMark /></div>
+  return <MobileScroll className="paper-screen demo-screen demo-entry plum-step" data-testid="demo-entry"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} />
+    <main className="demo-entry-content"><div className="demo-vertical-statement"><h1>{t.entryTitle}</h1></div>
       <section className="demo-choice"><h2>{t.choose}</h2><button className={mode === "shared" ? "selected red" : ""} onClick={() => onMode("shared")}><DeviceMobile size={29} /><span><strong>{t.shared}</strong><small>{t.sharedHint}</small></span><ArrowRight size={20} /></button><button className={mode === "remote" ? "selected blue" : ""} onClick={() => onMode("remote")}><UsersThree size={29} /><span><strong>{t.remote}</strong><small>{t.remoteHint}</small></span><ArrowRight size={20} /></button></section>
       <section className="demo-names"><label><span>{t.yourName}</span><KeyboardInput value={nameA} onChange={(event) => onNameA(event.target.value)} placeholder={t.yourNamePlaceholder} maxLength={24} /></label>{mode === "shared" && <label><span>{t.partnerName}</span><KeyboardInput value={nameB} onChange={(event) => onNameB(event.target.value)} placeholder={t.partnerNamePlaceholder} maxLength={24} /></label>}</section>
       {notice && <p className="form-notice">{notice}</p>}<SplitButton label={t.create} onClick={onCreate} disabled={busy || !nameA.trim() || (mode === "shared" && !nameB.trim())} />
@@ -176,7 +176,7 @@ function DemoEntry(props: { language: Language; mode: RoomMode; nameA: string; n
 
 function DemoJoin({ language, preview, name, notice, busy, t, onLanguage, onName, onJoin, onExit }: { language: Language; preview: Preview | null; name: string; notice: string; busy: boolean; t: typeof words.zh; onLanguage: (language: Language) => void; onName: (value: string) => void; onJoin: () => void; onExit: () => void }) {
   const unavailable = preview && !preview.joinOpen;
-  return <MobileScroll className="paper-screen demo-screen demo-join" data-testid="demo-join"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} /><div className="demo-red-corner" /><div className="demo-blue-corner" /><main className="demo-centered"><Wordmark language={language} /><h1>{unavailable ? t.expired : t.joinTitle}</h1><PauseMark /><p>{unavailable ? t.privacy : t.joinHint}</p>{!unavailable && <><label className="demo-line-field"><span>{t.yourName}</span><KeyboardInput value={name} onChange={(event) => onName(event.target.value)} placeholder={t.yourNamePlaceholder} maxLength={24} autoFocus /></label>{notice && <p className="form-notice">{notice}</p>}<SplitButton label={t.join} onClick={onJoin} disabled={busy || !name.trim() || !preview?.joinOpen} /></>}</main></MobileScroll>;
+  return <MobileScroll className="paper-screen demo-screen demo-join plum-step" data-testid="demo-join"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} /><div className="demo-red-corner" /><div className="demo-blue-corner" /><main className="demo-centered"><Wordmark language={language} /><h1>{unavailable ? t.expired : t.joinTitle}</h1><PauseMark /><p>{unavailable ? t.privacy : t.joinHint}</p>{!unavailable && <><label className="demo-line-field"><span>{t.yourName}</span><KeyboardInput value={name} onChange={(event) => onName(event.target.value)} placeholder={t.yourNamePlaceholder} maxLength={24} autoFocus /></label>{notice && <p className="form-notice">{notice}</p>}<SplitButton label={t.join} onClick={onJoin} disabled={busy || !name.trim() || !preview?.joinOpen} /></>}</main></MobileScroll>;
 }
 
 function DemoInvite({ language, room, qrUrl, joinUrl, t, onLanguage, onExit }: { language: Language; room: DemoRoom; qrUrl: string; joinUrl: string; t: typeof words.zh; onLanguage: (language: Language) => void; onExit: () => void }) {
@@ -188,7 +188,7 @@ function DemoInvite({ language, room, qrUrl, joinUrl, t, onLanguage, onExit }: {
     try { await navigator.share({ title: brandLabel(language), text: t.shareText + "\n" + joinUrl }); } // iOS share-sheet Copy drops a separate url
     catch (error) { if ((error as DOMException).name !== "AbortError") await copy(); }
   };
-  return <MobileScroll className="paper-screen demo-screen demo-invite" data-testid="demo-invite"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} /><div className="demo-red-corner" /><div className="demo-blue-side" /><main className="demo-centered"><Wordmark language={language} /><h1>{t.invite}</h1><PauseMark /><p>{t.inviteHint}</p>
+  return <MobileScroll className="paper-screen demo-screen demo-invite plum-step" data-testid="demo-invite"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} /><div className="demo-red-corner" /><div className="demo-blue-side" /><main className="demo-centered"><Wordmark language={language} /><h1>{t.invite}</h1><PauseMark /><p>{t.inviteHint}</p>
     <SplitButton label={t.sendInvite} onClick={share} />
     <div className="demo-invite-secondary"><button onClick={copy}>{copied ? <CheckCircle size={18} weight="fill" /> : <Copy size={18} />}{copied ? localized(language, "已复制", "Copied", "Copiado") : t.copyLink}</button><button onClick={() => setShowQr((value) => !value)}><QrCode size={18} />{showQr ? t.hideQr : t.showQr}</button></div>
     {showQr && qrUrl && <div className="demo-qr-panel"><img className="demo-qr" src={qrUrl} alt={`${t.invite} ${room.code}`} /></div>}
@@ -196,7 +196,7 @@ function DemoInvite({ language, room, qrUrl, joinUrl, t, onLanguage, onExit }: {
 }
 
 function DemoConsent({ language, room, notice, busy, t, onLanguage, onConsent, onStart, onExit }: { language: Language; room: DemoRoom; notice: string; busy: boolean; t: typeof words.zh; onLanguage: (language: Language) => void; onConsent: (id: string) => void; onStart: () => void; onExit: () => void }) {
-  return <MobileScroll className="paper-screen demo-screen demo-consent" data-testid="demo-consent"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} /><div className="demo-red-corner" /><div className="demo-blue-corner right" /><main className="demo-centered"><Wordmark language={language} /><h1>{t.connected}</h1><PauseMark /><p>{t.consentHint}</p><div className="demo-consent-pair">{room.participants.map((participant) => { const agreed = room.consents.find((item) => item.participantId === participant.id)?.consented; const canConfirm = room.canControlAllSpeakers || room.currentParticipantId === participant.id; return <article key={participant.id} className={participant.role === "A" ? "red" : "blue"}><div>{participant.name.slice(0, 2)}</div><strong>{participant.name}</strong>{agreed ? <span><CheckCircle size={17} weight="fill" />{t.consented}</span> : <button onClick={() => onConsent(participant.id)} disabled={!canConfirm || busy}>{t.consent}</button>}</article>; })}</div><p className="demo-local-note"><LockKey size={16} />{t.localOnly}</p>{notice && <p className="form-notice">{notice}</p>}<SplitButton label={t.start} onClick={onStart} disabled={!room.allConsented} /></main></MobileScroll>;
+  return <MobileScroll className="paper-screen demo-screen demo-consent plum-step" data-testid="demo-consent"><DemoHeader language={language} onLanguage={onLanguage} onBack={onExit} /><div className="demo-red-corner" /><div className="demo-blue-corner right" /><main className="demo-centered"><Wordmark language={language} /><h1>{t.connected}</h1><PauseMark /><p>{t.consentHint}</p><div className="demo-consent-pair">{room.participants.map((participant) => { const agreed = room.consents.find((item) => item.participantId === participant.id)?.consented; const canConfirm = room.canControlAllSpeakers || room.currentParticipantId === participant.id; return <article key={participant.id} className={participant.role === "A" ? "red" : "blue"}><div>{participant.name.slice(0, 2)}</div><strong>{participant.name}</strong>{agreed ? <span><CheckCircle size={17} weight="fill" />{t.consented}</span> : <button onClick={() => onConsent(participant.id)} disabled={!canConfirm || busy}>{t.consent}</button>}</article>; })}</div><p className="demo-local-note"><LockKey size={16} />{t.localOnly}</p>{notice && <p className="form-notice">{notice}</p>}<SplitButton label={t.start} onClick={onStart} disabled={!room.allConsented} /></main></MobileScroll>;
 }
 
 function DemoRoomScreen({ room, account, health, language, notice, t, onNotice, onRoom, onAccount, onExit }: { room: DemoRoom | null; account: Account | null; health: Health | null; language: Language; notice: string; t: typeof words.zh; onNotice: (value: string) => void; onRoom: (room: DemoRoom) => void; onAccount: (account: Account) => void; onExit: () => void }) {
@@ -222,7 +222,7 @@ function DemoRoomScreen({ room, account, health, language, notice, t, onNotice, 
   const measuredComposerHeight = composerHeight || (room.canControlAllSpeakers ? 214 : 142);
   const aiActive = Boolean(room.analyzing || room.analysisMeta);
   const partialPerson = voice.partial ? participants.get(voice.partial.speakerId) : null;
-  return <div className="room-shell" data-testid="demo-room" style={{ "--message-bottom": `${measuredComposerHeight}px` } as React.CSSProperties}><header className="room-header"><button onClick={onExit} aria-label={t.back}><ArrowLeft size={20} /></button><div><span>{t.room}</span><strong>{room.code}</strong></div><span className="demo-expiry">{Math.max(1, Math.ceil((new Date(room.expiresAt).getTime() - Date.now()) / 60000))}m</span></header>
+  return <div className="room-shell" data-testid="demo-room" style={{ "--message-bottom": `${measuredComposerHeight}px` } as React.CSSProperties}><header className="room-header"><button onClick={onExit} aria-label={t.back}><ArrowLeft size={20} /></button><div><span>{t.room}</span><strong>{room.code}</strong></div><span className="demo-expiry">{Math.max(1, Math.ceil((new Date(room.expiresAt).getTime() - Date.now()) / 60000))}m</span><DemoFeedback language={language} /></header>
     <div className="room-presence"><div className="participant-pair">{room.participants.map((participant) => <span key={participant.id} className={participant.role === "A" ? "red-person" : "blue-person"}>{initialOf(participant.name)}</span>)}</div><p>{t.connected}<i /></p><span className={`ai-status ${health?.aiReady ? "ready" : "fallback"}`}><Sparkle size={13} weight="fill" />{health?.aiReady ? health.model : "Local"}</span></div>
     <div ref={split.containerRef} className={`mediation-workspace ${aiActive ? "ai-active" : ""}`} style={split.style}>
       <section className="conversation-pane"><MobileScroll className="message-scroll"><main className="message-content">{room.safety.level > 0 && <aside className={`safety-banner level-${room.safety.level}`}><WarningCircle size={22} weight="fill" /><p>{room.safety.message}</p></aside>}{!room.messages.length && !voice.partial ? <section className="empty-conversation"><HandHeart size={40} /><h2>{t.emptyTitle}</h2><p>{t.emptyBody}</p></section> : room.messages.map((message) => { const person = participants.get(message.participantId); return <article key={message.id} className={`message ${person?.role === "A" ? "side-a" : "side-b"}`}><header>{person?.name}{message.source === "voice" && <Waveform size={14} />}</header><p>{message.text}</p></article>; })}{voice.partial && <article className={`message live-partial ${partialPerson?.role === "A" ? "side-a" : "side-b"}`} data-testid="live-transcript"><header>{partialPerson?.name}<Waveform size={14} /></header><p>{voice.partial.text || localized(language, "正在听…", "Listening…", "Escuchando…")}</p></article>}</main></MobileScroll></section>
@@ -247,7 +247,17 @@ function DemoInlineAnalysis({ room, account, notice, t, analysisRef, onRoom, onA
     </section>}</main></section>;
 }
 
-function DemoHeader({ language, onLanguage, onBack }: { language: Language; onLanguage: (language: Language) => void; onBack: () => void }) { return <header className="demo-header"><button onClick={onBack} aria-label={localized(language, "返回", "Back", "Volver")}><ArrowLeft size={21} /></button><Wordmark language={language} /><div className="demo-language" role="group" aria-label={localized(language, "选择界面语言", "Choose display language", "Elegir idioma de la interfaz")}>{languages.map((item, index) => <span key={item}>{index > 0 && <i>/</i>}<button type="button" className={language === item ? "active" : ""} onClick={() => onLanguage(item)} aria-pressed={language === item}>{item.toUpperCase()}</button></span>)}</div></header>; }
+function DemoHeader({ language, onLanguage, onBack }: { language: Language; onLanguage: (language: Language) => void; onBack: () => void }) {
+  return <header className="demo-header">
+    <button type="button" onClick={onBack} aria-label={localized(language, "返回", "Back", "Volver")}><ArrowLeft size={21} /></button>
+    <Wordmark language={language} />
+    <LanguageSwitch language={language} onLanguage={onLanguage} />
+    <DemoFeedback language={language} />
+  </header>;
+}
+function DemoFeedback({ language }: { language: Language }) {
+  return <a className="demo-feedback" href="/?view=feedback" aria-label={localized(language, "反馈", "Feedback", "Comentarios")}><ChatCircleText size={20} /></a>;
+}
 function Wordmark({ language }: { language: Language }) { return <div className="home-wordmark" aria-label={brandLabel(language)}><strong>Ourever</strong>{language === "zh" && <span>两个人的关系助手</span>}</div>; }
 function PauseMark() { return <div className="pause-mark" aria-hidden="true"><i /><i /><i /></div>; }
 function SplitButton({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) { return <button className="split-cta" type="button" onClick={onClick} disabled={disabled}><img src="/assets/brand/split-cta-background-tight.png" alt="" aria-hidden="true" draggable={false} /><span>{label}</span><i><ArrowRight size={25} /></i></button>; }

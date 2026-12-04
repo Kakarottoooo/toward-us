@@ -454,3 +454,31 @@
 .conversation-skeleton .conversation-stream { flex: 1 1 auto; }
 @keyframes skeleton-sheen { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 @media (prefers-reduced-motion: reduce) { .skeleton-line { animation: none; } }
+
+
+.conversation-segments.has-people-tab { grid-template-columns: minmax(0, 4fr) minmax(0, 6fr); }
+.conversation-segments button svg { flex: 0 0 17px; }
+@media (max-width: 427px) {
+  .conversation-segments button { gap: 4px; padding-inline: 2px; border-inline-width: 0; }
+}
+.conversation-segments [data-testid="tab-people"] { white-space: normal; line-height: 1.15; }
+.conversation-segments [data-testid="tab-people"] span { min-width: 0; }
+.conversation-thread.has-reply-coach { padding-inline: 16px; }
+.private-failed { gap: 3px; align-items: flex-end; }
+.private-failed-actions { display: flex; align-items: center; gap: 4px; color: var(--jian-ink); }
+.private-failed-help { max-width: min(100%, 320px); padding: 8px 12px; border: 1px solid var(--jian-line); border-radius: 12px; }
+.private-failed-help p, .crisis-help p { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.private-failed :is(.private-failed-actions, .private-failed-help) button {
+  min-width: 44px; min-height: 44px; padding-inline: 10px;
+  border: 1px solid var(--jian-line); background: var(--jian-paper-bright); border-radius: 999px;
+  color: var(--jian-blue); cursor: pointer; font: inherit; font-size: 14px;
+}
+.private-failed-help button { margin-top: 6px; }
+.crisis-help { display: grid; gap: 12px; padding: 0 2px 14px; }
+.crisis-call {
+  display: inline-flex; width: fit-content; min-height: 44px; align-items: center; padding: 0 14px;
+  border-radius: 999px; background: var(--jian-blue); color: white; text-decoration: none; font-weight: 600;
+}
+.us-privacy-intro { margin: 4px 16px 8px; }
+.us-privacy-intro button { min-height: 44px; }
+.allowance-notice { flex: none; margin: 2px 16px 6px; color: var(--jian-ink); font-size: 14px; line-height: 1.4; }

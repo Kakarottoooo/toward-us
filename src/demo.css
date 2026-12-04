@@ -76,3 +76,34 @@
   .demo-entry-content { padding-top: 5px; }.demo-vertical-statement { height: 268px; }.demo-vertical-statement h1 { font-size: 23px; }.demo-choice > button { min-height: 62px; }.demo-centered { padding-top: 55px; }.demo-centered > .home-wordmark { margin-bottom: 34px; }.demo-qr { width: 186px; height: 186px; }.demo-consent-pair { margin-top: 28px; }
 }
 @media (prefers-reduced-motion: reduce) { .demo-waiting i { animation: none; } }
+
+
+.demo-screen.plum-step { --jian-ink: var(--cream); --jian-muted: var(--soft-ink); --jian-line: var(--mauve); }
+.demo-screen.plum-step .demo-header {
+  grid-template-columns: 44px minmax(0, 1fr) auto 44px;
+  gap: 6px; padding: max(12px, env(safe-area-inset-top)) 14px 12px;
+  min-height: 68px; background: var(--plum);
+}
+.demo-header > button, .demo-feedback { min-width: 44px; min-height: 44px; display: grid; place-items: center; }
+.demo-feedback { color: inherit; border: 1px solid currentColor; border-radius: 50%; text-decoration: none; }
+.demo-screen.plum-step :is(.home-wordmark strong, .home-wordmark span, .demo-feedback) { color: var(--cream); }
+.demo-header .entry-language-menu { left: auto; right: 0; transform: none; }
+.demo-screen.plum-step :is(.demo-red-corner, .demo-blue-corner, .demo-blue-side, .pause-mark) { display: none; }
+.demo-screen.plum-step :is(.demo-entry-content, .demo-centered) { padding: 18px 22px max(24px, env(safe-area-inset-bottom)); }
+.demo-screen.plum-step .demo-centered > .home-wordmark { margin: 20px auto; }
+.demo-screen.plum-step .demo-vertical-statement { display: block; height: auto; padding: 0 0 23px; }
+.demo-screen.plum-step .demo-vertical-statement h1 {
+  writing-mode: horizontal-tb; font: 730 clamp(26px, 7.3vw, 38px)/1.16 var(--jian-sans);
+  letter-spacing: 0; white-space: pre-line; text-wrap: balance;
+}
+.demo-screen.plum-step .demo-choice { display: grid; gap: 8px; border: 0; }
+.demo-screen.plum-step .demo-choice > button {
+  background: var(--mauve); color: var(--cream); border: 1px solid var(--soft-ink); border-radius: 15px;
+}
+.demo-screen.plum-step .demo-choice > button.selected { box-shadow: none; border-color: var(--apricot); }
+.demo-screen.plum-step .demo-choice > button svg:first-child { color: var(--apricot); }
+.demo-screen.plum-step :is(.demo-names, .demo-line-field) input { min-height: 44px; border-radius: 8px; padding: 0 8px; }
+.demo-screen.plum-step .demo-consent-pair article :is(button, div), .demo-screen.plum-step .demo-waiting i {
+  background: var(--mauve); color: var(--cream);
+}
+.room-shell .room-header { grid-template-columns: 44px minmax(0, 1fr) auto 44px; gap: 6px; }

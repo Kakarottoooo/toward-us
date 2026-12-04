@@ -11,6 +11,7 @@ export function useRealtimeTranscription<T>({
   onError: reportError,
   onTranscript,
   onSpeechStarted,
+  onSpeechStopped,
   getMicrophone,
 }: {
   endpoint: string;
@@ -19,6 +20,7 @@ export function useRealtimeTranscription<T>({
   onError: (message: string, source: "microphone" | "connection") => void;
   onTranscript?: (text: string, itemId: string, speakerId: string) => Promise<T>;
   onSpeechStarted?: (itemId: string, speakerId: string) => void;
+  onSpeechStopped?: (itemId: string, speakerId: string) => void;
   getMicrophone?: () => Promise<MediaStream>;
 }) {
   // The messages below (and the server's) are Chinese; English and Spanish screens get their own words.
@@ -35,10 +37,10 @@ export function useRealtimeTranscription<T>({
   const completedRef = useRef(new Set<string>());
   const itemSpeakersRef = useRef(new Map<string, string>());
   const itemTextRef = useRef(new Map<string, string>());
-  const callbacksRef = useRef({ onCommitted, onError, onTranscript, onSpeechStarted });
+  const callbacksRef = useRef({ onCommitted, onError, onTranscript, onSpeechStarted, onSpeechStopped });
   const endpointRef = useRef(endpoint);
   const generationRef = useRef(0);
-  useEffect(() => { callbacksRef.current = { onCommitted, onError, onTranscript, onSpeechStarted }; }, [onCommitted, reportError, onTranscript, onSpeechStarted]);
+  useEffect(() => { callbacksRef.current = { onCommitted, onError, onTranscript, onSpeechStarted, onSpeechStopped }; }, [onCommitted, reportError, onTranscript, onSpeechStarted, onSpeechStopped]);
 
   useEffect(() => { speakerRef.current = speakerId; }, [speakerId]);
 
@@ -135,6 +137,10 @@ export function useRealtimeTranscription<T>({
         itemSpeakersRef.current.set(itemId, speakerRef.current);
         itemTextRef.current.set(itemId, "");
         setPartial({ itemId, speakerId: speakerRef.current, text: "" });
+      }
+      if (data.type === "input_audio_buffer.speech_stopped" && itemId) {
+        const speaker = itemSpeakersRef.current.get(itemId);
+        if (speaker) callbacksRef.current.onSpeechStopped?.(itemId, speaker);
       }
       if (data.type === "conversation.item.input_audio_transcription.delta" && itemId) {
         const text = `${itemTextRef.current.get(itemId) || ""}${data.delta || ""}`;

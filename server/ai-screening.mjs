@@ -5,8 +5,8 @@ import { checkCurrentAiPermission, servingAiAccounts } from "./ai-ledger.mjs";
 import { currentAiUser } from "./ai-budget.mjs";
 
 const errors = {
-  ai_screening_unavailable: ["Ourever 暂时没法检查这条消息，请稍后再试。", "Ourever can't check this message right now — try again in a moment.", "Ourever no puede revisar este mensaje ahora mismo. Inténtalo de nuevo en un momento."],
-  ai_content_blocked: ["这段内容未通过安全检查。请调整内容，或在设置中联系支持。", "This content did not pass safety screening. Revise it or contact Support in Settings.", "El contenido no pasó la revisión de seguridad. Edítalo o contacta con soporte en Ajustes."],
+  ai_screening_unavailable: ["消息暂时没发出去，请重试。", "That message couldn’t be sent. Try again.", "El mensaje no se pudo enviar. Inténtalo de nuevo."],
+  ai_content_blocked: ["这条消息没发出去。你可以换个说法，或在设置中联系支持。", "That message wasn’t sent. You can rephrase it or contact Support in Settings.", "El mensaje no se envió. Puedes reformularlo o contactar con soporte en Ajustes."],
 };
 function failure(code) {
   const language = currentAiUser()?.language;

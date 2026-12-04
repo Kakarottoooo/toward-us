@@ -71,7 +71,7 @@ import { REWARD_LOCK } from "./reward-ledger.mjs";
 import { createAppMetricsRouter } from "./app-metrics.mjs";
 import { createWidgetRouter } from "./widget-router.mjs";
 import { createCharacterRouter } from "./character.mjs";
-import { remainingInteractiveCalls } from "./ai-budget.mjs";
+import { claimInteractiveNotice, interactiveAllowance } from "./ai-budget.mjs";
 import { createMembershipRouter } from "./membership.mjs";
 import { createBetaRouter } from "./beta.mjs";
 import { createIMessageChannel } from "./channels/imessage.mjs";
@@ -234,7 +234,10 @@ export function createApiApp({ store, mediator: rawMediator, production = false,
   app.use(aiUserMiddleware);
 
   app.get("/api/membership/allowance", requireAuth, async (req, res) => {
-    res.set("Cache-Control", "no-store").json({ remaining: await remainingInteractiveCalls(store, req.auth.user.id) });
+    res.set("Cache-Control", "no-store").json(await interactiveAllowance(store, req.auth.user.id));
+  });
+  app.post("/api/membership/allowance/notice", requireAuth, async (req, res) => {
+    res.set("Cache-Control", "no-store").json({ notice: await claimInteractiveNotice(store, req.auth.user.id) });
   });
   app.get("/api/referrals/me", requireAuth, async (req, res) => {
     res.json(await referralPage(store, req.auth.user.id, { installId: req.get("x-install-id") }));
@@ -813,7 +816,7 @@ export function createApiApp({ store, mediator: rawMediator, production = false,
 
   app.use((error, req, res, _next) => {
     if (res.headersSent) return;
-    res.status(error?.statusCode || 500).json({ error: error?.statusCode ? error.message : localText(languageOf(req), "服务器暂时无法完成这个请求。", "The server could not complete this request right now.", "El servidor no pudo completar esta solicitud ahora."), ...(error?.code === AI_LIMIT ? { code: AI_LIMIT, upgrade: error.upgrade === true, background: error.background === true } : {}) });
+    res.status(error?.statusCode || 500).json({ error: error?.statusCode ? error.message : localText(languageOf(req), "服务器暂时无法完成这个请求。", "The server could not complete this request right now.", "El servidor no pudo completar esta solicitud ahora."), ...(error?.code === AI_LIMIT ? { code: AI_LIMIT, upgrade: error.upgrade === true, background: error.background === true } : {}), ...(["ai_screening_unavailable", "ai_content_blocked"].includes(error?.code) ? { code: error.code } : {}) });
   });
 
   return app;

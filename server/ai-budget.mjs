@@ -122,13 +122,37 @@ async function allowanceScope(store, userId, now, caps) {
   return { relationshipId, plan, couplePlan, id: usageId(relationshipId || `user-${userId}`, day(now)) };
 }
 
-export async function remainingInteractiveCalls(store, userId, now = new Date()) {
+export async function interactiveAllowance(store, userId, now = new Date()) {
   const { relationshipId, plan, couplePlan, id } = await allowanceScope(store, userId, now, AI_CAPS);
   const record = await store.getRelationshipRecordForUser(COLLECTION, id, userId);
   const counts = record?.counts || {};
   const personal = plan.person - sum(counts[userId] || {}, "interactive");
   const shared = couplePlan.couple - Object.values(counts).reduce((n, row) => n + sum(row, "interactive"), 0);
-  return Math.max(0, relationshipId ? Math.min(personal, shared) : personal);
+  const remaining = Math.max(0, relationshipId ? Math.min(personal, shared) : personal);
+  return {
+    remaining,
+    nearLimit: plan === AI_CAPS.free && remaining > 0
+      && (personal <= plan.person * 0.2 || Boolean(relationshipId && shared <= couplePlan.couple * 0.2)),
+    resetAt: new Date(`${day(now)}T00:00:00.000Z`).getTime() + 86_400_000,
+    limits: { free: { person: AI_CAPS.free.person, couple: AI_CAPS.free.couple }, member: { person: AI_CAPS.paid.person, couple: AI_CAPS.paid.couple } },
+  };
+}
+
+export async function claimInteractiveNotice(store, userId, now = new Date()) {
+  const { nearLimit, remaining, resetAt } = await interactiveAllowance(store, userId, now);
+  if (!nearLimit) return null;
+  const id = inputsId(userId), today = day(now);
+  return store.transaction(`ai-usage:${id}`, async (tx) => {
+    const current = await tx.getRelationshipRecordForUser(COLLECTION, id, userId);
+    if (current?.noticeDay === today) return null;
+    if (current) await tx.updateRelationshipRecordForUser(COLLECTION, id, userId, (record) => { record.noticeDay = today; });
+    else {
+      const record = createRelationshipRecord({ relationshipId: null, userId, visibility: "private", aiAccessScope: "none", approvalPolicy: "owner", status: "recorded", provenanceSource: "system", noticeDay: today });
+      record.id = id;
+      await tx.createRelationshipRecord(COLLECTION, record);
+    }
+    return { remaining, resetAt };
+  });
 }
 
 /** Counts one call for this person, or throws the "today's limit" error if a cap is reached. */

@@ -6,6 +6,7 @@ import { BottomSheet } from "../navigation/Sheet";
 import { PageHeader, readUsHidden, usHiddenKey } from "../conversation/ConversationHome";
 import { MemoryWorkspace } from "../memories/MemoryWorkspace";
 import { ProfilePage } from "../profile/ProfilePage";
+import { CrisisHelp, crisisHelpTitle } from "./CrisisHelp";
 import { NotificationSettings } from "./NotificationSettings";
 import { jsonBody, relationshipApi } from "../relationship/api";
 import { CharacterMaker } from "../character/CharacterMaker";
@@ -21,7 +22,7 @@ type Summary = { id: string; relationshipId?: string; issueId: string; text: str
 type PrivacyData = { privateRetentionDays: number | null; recoveryEnabled: boolean; privateCount: number; aiConsentAt?: string | null; relationships: Array<{ id: string; status: string }>; sharedSummaries: Summary[]; consentHistory: Array<{ eventType: string; createdAt: string; sourceVersion?: number }> };
 type PendingAction = { kind: "retention" | "recovery" | "export" | "delete-private" | "leave" | "account" | "ai"; days?: number | null } | { kind: "withdraw"; summary: Summary };
 type Page = "account" | "main" | "access" | "referrals" | "membership" | "founder" | "profile" | "notifications" | "processors" | "memory" | "retention" | "summaries" | "history" | "recovery" | "character" | "report";
-type SettingsProps = { onName: (name: string, addedPassword?: boolean) => void; onFeedback?: () => void; initialPage?: "character" | "profile" | "membership" | "referrals" | "processors"; onAsk?: (text: string) => void; onEarlierPeople?: () => void; user: { id: string; name: string; email: string; passwordless?: boolean }; relationshipId: string | null; partnerName: string | null; language: Language; onLanguage: (language: Language) => void; onBack: () => void; onLogout: () => void; onLeft: () => void | Promise<void>; onAiConsent?: (at: string | null) => void; onDeleted: () => void | Promise<void> };
+type SettingsProps = { onName: (name: string, addedPassword?: boolean) => void; onFeedback?: () => void; initialPage?: "character" | "profile" | "membership" | "referrals" | "processors"; onAsk?: (text: string) => void; onEarlierPeople?: () => void; onPartnerInvite: () => void; user: { id: string; name: string; email: string; passwordless?: boolean }; relationshipId: string | null; partnerName: string | null; language: Language; onLanguage: (language: Language) => void; onBack: () => void; onLogout: () => void; onLeft: () => void | Promise<void>; onAiConsent?: (at: string | null) => void; onDeleted: () => void | Promise<void> };
 
 type AccountBridge = { info(): Promise<{ app_version: string; build: string }>; shareExport?(options: { contents: string }): Promise<{ completed: boolean }> };
 const accountBridge = () => (window as Window & { Capacitor?: { Plugins?: { OureverFeedback?: AccountBridge } } }).Capacitor?.Plugins?.OureverFeedback;
@@ -40,7 +41,7 @@ function Row({ icon, tone = "blue", label, value, onClick, danger = false, testI
 const Group = ({ title, note, children }: { title?: string; note?: string; children: ReactNode }) => <section className="settings-group">{title && <h2>{title}</h2>}<div className="settings-card">{children}</div>{note && <p className="settings-note">{note}</p>}</section>;
 
 /** Settings: account, language, privacy and data, each one row deep; every irreversible step is confirmed in a sheet with the password. */
-export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlierPeople, user, relationshipId, partnerName, language, onLanguage, onBack, onLogout, onLeft, onAiConsent, onDeleted }: SettingsProps) {
+export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlierPeople, onPartnerInvite, user, relationshipId, partnerName, language, onLanguage, onBack, onLogout, onLeft, onAiConsent, onDeleted }: SettingsProps) {
   const t = (zh: string, en: string, es: string) => localized(language, zh, en, es);
   const keyboard = useKeyboard();
   const [version, setVersion] = useState("");
@@ -70,6 +71,7 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
   useEffect(() => { void relationshipApi<Membership>("/api/membership").then((value) => setPlan(value.plan)).catch(() => {}); }, [page]);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [password, setPassword] = useState(""); const [confirmed, setConfirmed] = useState(false);
+  const [crisisHelp, setCrisisHelp] = useState(false);
   const [recoveryCode, setRecoveryCode] = useState(""); const [showCode, setShowCode] = useState(false);
   const [busy, setBusy] = useState(false); const [notice, setNotice] = useState("");
   // 举报或求助 (App Review 1.2): what it is about and what happened; it reaches the team's queue marked urgent.
@@ -159,7 +161,7 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
   const paired = Boolean(data?.relationships.some((relationship) => ["active", "pending"].includes(relationship.status)));
   const confirmedSummaries = (data?.sharedSummaries || []).filter((summary) => summary.status === "confirmed");
   const summaryIsCurrent = (summary: Summary) => Boolean(summary.relationshipId && data?.relationships.some((relationship) => relationship.id === summary.relationshipId && relationship.status === "active"));
-  const titles: Record<Page, string> = { account: t("名字与密码", "Name and password", "Nombre y contraseña"), main: t("设置", "Settings", "Ajustes"), referrals: inviteTitle(language), membership: t("Ourever 会员", "Ourever membership", "Membresía Ourever"), founder: t("内测看板", "Beta board", "Panel de beta"), profile: t("关于我们", "About us", "Sobre nosotros"), processors: t("AI 与数据处理方", "AI and data processors", "IA y encargados de datos"), report: t("举报或求助", "Report or get help", "Denunciar o pedir ayuda"), access: t("Ourever 能看到什么", "What Ourever can see", "Qué puede ver Ourever"), memory: t("Ourever 记得的事", "What Ourever remembers", "Lo que Ourever recuerda"), notifications: t("通知", "Notifications", "Notificaciones"), retention: t("私人内容保留", "Private content", "Contenido privado"), summaries: t("我授权的共同摘要", "Summaries I shared", "Resúmenes que compartí"), history: t("同意与操作记录", "Consent history", "Historial de consentimiento"), recovery: t("恢复码", "Recovery code", "Código de recuperación"), character: t("我们的角色", "Our character", "Nuestro personaje") };
+  const titles: Record<Page, string> = { account: t("名字与密码", "Name and password", "Nombre y contraseña"), main: t("设置", "Settings", "Ajustes"), referrals: inviteTitle(language), membership: t("Ourever 会员", "Ourever membership", "Membresía Ourever"), founder: t("内测看板", "Beta board", "Panel de beta"), profile: t("我们俩的资料", "About us two", "Sobre los dos"), processors: t("AI 与数据处理方", "AI and data processors", "IA y encargados de datos"), report: t("举报或求助", "Report or get help", "Denunciar o pedir ayuda"), access: t("Ourever 能看到什么", "What Ourever can see", "Qué puede ver Ourever"), memory: t("Ourever 记得的事", "What Ourever remembers", "Lo que Ourever recuerda"), notifications: t("通知", "Notifications", "Notificaciones"), retention: t("私人内容保留", "Private content", "Contenido privado"), summaries: t("我授权的共同摘要", "Summaries I shared", "Resúmenes que compartí"), history: t("同意与操作记录", "Consent history", "Historial de consentimiento"), recovery: t("恢复码", "Recovery code", "Código de recuperación"), character: t("我们的角色", "Our character", "Nuestro personaje") };
 
   const [name, setName] = useState(user.name);
   const [current, setCurrent] = useState("");
@@ -185,6 +187,7 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
       <Row icon={<Key size={18} />} label={titles.account} onClick={() => open("account")} />
       <Row icon={<Crown size={18} weight="fill" />} tone="pink" label={titles.membership} value={plan === "member" ? t("已开通", "Active", "Activa") : plan === "free" ? t("免费版", "Free", "Gratis") : ""} onClick={() => open("membership")} testId="settings-membership" />
       <Row icon={<UsersThree size={18} weight="bold" />} tone="green" label={titles.referrals} onClick={() => open("referrals")} testId="settings-referrals" />
+      {!relationshipId && <Row icon={<UsersThree size={18} />} tone="pink" label={t("伴侣邀请", "Partner invitation", "Invitación de pareja")} onClick={onPartnerInvite} />}
       {founder && <Row icon={<ListChecks size={18} weight="bold" />} tone="green" label={titles.founder} onClick={() => open("founder")} testId="settings-founder" />}
       <Row icon={<Heart size={18} weight="fill" />} tone="pink" label={titles.profile} value={partnerName ? t(`你、${isolate(partnerName)}和你们俩`, `You, ${isolate(partnerName)}, and the two of you`, `Tú, ${isolate(partnerName)} y los dos juntos`) : ""} onClick={() => open("profile")} testId="settings-profile" />
     </Group>
@@ -202,7 +205,8 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
     <Group note={usShown ? t("“我们俩”是你、TA 和 Ourever 一起的对话。不喜欢可以关掉，只影响你自己的屏幕。", "Us is the chat for you, your partner and Ourever. If it isn't for you, turn it off; it only changes your own screen.", "Nosotros es el chat entre tú, tu pareja y Ourever. Si no te gusta, apágalo; solo cambia tu pantalla.") : t("已隐藏：顶部只剩“只有我”，TA 在“我们俩”里说的话你在这里看不到。你们的关系、日历和共享内容都不变，随时可以再打开。", "Hidden: the top shows only Just me, and you won't see what your partner says in Us here. Your relationship, calendar and shared things stay the same; turn it back on anytime.", "Oculto: arriba solo queda Solo yo y aquí no verás lo que tu pareja diga en Nosotros. Su relación, calendario y lo compartido siguen igual; vuelve a activarlo cuando quieras.")}>
       <label className="settings-row settings-switch-row"><span className="settings-icon tone-pink"><UsersThree size={18} weight="bold" /></span><span className="settings-switch-text"><span>{t("显示“我们俩”", "Show Us", "Mostrar Nosotros")}</span></span><input type="checkbox" role="switch" className="settings-switch" checked={usShown} onChange={toggleUs} data-testid="show-us" /></label>
     </Group>
-    <Group title={t("隐私", "Privacy", "Privacidad")} note={t("退出关系或管理自己的数据，都不需要对方批准。", "Leaving a relationship or managing your own data never needs your partner's approval.", "Salir de una relación o gestionar tus datos nunca requiere la aprobación de tu pareja.")}>
+    <Group title={t("隐私与安全", "Privacy & safety", "Privacidad y seguridad")} note={t("退出关系或管理自己的数据，都不需要对方批准。", "Leaving a relationship or managing your own data never needs your partner's approval.", "Salir de una relación o gestionar tus datos nunca requiere la aprobación de tu pareja.")}>
+      <Row icon={<Lifebuoy size={18} />} tone="blue" label={crisisHelpTitle(language)} onClick={() => setCrisisHelp(true)} testId="settings-crisis-help" />
       <Row icon={<Eye size={18} weight="bold" />} tone="blue" label={titles.access} onClick={() => open("access")} testId="settings-access" />
       <Row icon={<Brain size={18} weight="bold" />} tone="pink" label={titles.memory} onClick={() => open("memory")} testId="settings-memory" />
       <Row icon={<ShieldCheck size={18} weight="bold" />} tone="green" label={titles.processors} onClick={() => open("processors")} testId="settings-processors" />
@@ -212,13 +216,7 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
       {relationshipId && onEarlierPeople && <Row icon={<Eye size={18} weight="bold" />} tone="gray" label={t("以前的档案", "Earlier people", "Personas anteriores")} onClick={onEarlierPeople} testId="settings-earlier-people" />}
     </Group>
     <Group title={t("账号与数据", "Account and data", "Cuenta y datos")}>
-      <Row icon={<Key size={18} weight="bold" />} tone="gray" label={titles.recovery} value={data ? data.recoveryEnabled ? t("已设置", "On", "Activado") : t("未设置", "Not set up", "Sin configurar") : ""} onClick={() => open("recovery")} />
       <Row icon={<DownloadSimple size={18} weight="bold" />} tone="blue" label={t("下载我的数据", "Download my data", "Descargar mis datos")} onClick={() => prepare({ kind: "export" })} />
-    </Group>
-    <Group title={t("危险操作", "Danger zone", "Zona de riesgo")} note={user.passwordless ? recentSignInHint : data ? t(`你现在有 ${data.privateCount} 条私人记录。每一项都会先说明影响，再请你输入密码确认。`, `You have ${counted(data.privateCount, "private record", "private records")}. Each step explains what it does and asks for your password first.`, `Tienes ${counted(data.privateCount, "registro", "registros")} privados. Cada paso explica lo que hace y pide tu contraseña.`) : undefined}>
-      {paired && <Row icon={<LinkBreak size={18} weight="bold" />} tone="red" danger label={t("退出当前关系", "Leave this relationship", "Salir de esta relación")} onClick={() => prepare({ kind: "leave" })} />}
-      <Row icon={<Trash size={18} weight="bold" />} tone="red" danger label={t("删除我的私人内容", "Delete my private content", "Borrar mi contenido privado")} onClick={() => prepare({ kind: "delete-private" })} />
-      <Row icon={<UserMinus size={18} weight="bold" />} tone="red" danger label={t("删除账号", "Delete account", "Borrar la cuenta")} onClick={() => prepare({ kind: "account" })} />
     </Group>
     <Group title={t("帮助与条款", "Help and terms", "Ayuda y condiciones")}>
       {onFeedback && <Row icon={<Flag size={18} />} tone="gray" label={t("应用反馈", "App feedback", "Comentarios sobre la app")} onClick={onFeedback} testId="settings-feedback" />}
@@ -227,6 +225,13 @@ export function SettingsPage({ onName, onFeedback, initialPage, onAsk, onEarlier
       <Row icon={<ShieldCheck size={18} weight="bold" />} tone="green" label={t("隐私政策", "Privacy Policy", "Política de privacidad")} onClick={() => location.assign(`/privacy?lang=${language}`)} testId="settings-privacy-policy" />
       <Row icon={<FileText size={18} weight="bold" />} tone="gray" label={t("使用条款", "Terms of Use", "Condiciones de uso")} onClick={() => location.assign(`/terms?lang=${language}`)} testId="settings-terms" />
     </Group>
+    <Group title={t("账号保护与删除", "Account security and deletion", "Seguridad y eliminación de la cuenta")} note={user.passwordless ? recentSignInHint : data ? t(`你有 ${data.privateCount} 项已保存的私人条目（例如一段对话或一张照片）。每一项都会先说明影响，再请你输入密码确认。`, `You have ${counted(data.privateCount, "saved private item", "saved private items")} (for example, a conversation or a photo). Each step explains what it does and asks for your password first.`, `Contenido privado guardado: ${data.privateCount} (por ejemplo, una conversación o una foto). Cada paso explica lo que hace y pide tu contraseña.`) : undefined}>
+      {paired && <Row icon={<LinkBreak size={18} weight="bold" />} tone="red" danger label={t("退出当前关系", "Leave this relationship", "Salir de esta relación")} onClick={() => prepare({ kind: "leave" })} />}
+      <Row icon={<Trash size={18} weight="bold" />} tone="red" danger label={t("删除我的私人内容", "Delete my private content", "Borrar mi contenido privado")} onClick={() => prepare({ kind: "delete-private" })} />
+      <Row icon={<UserMinus size={18} weight="bold" />} tone="red" danger label={t("删除账号", "Delete account", "Borrar la cuenta")} onClick={() => prepare({ kind: "account" })} />
+      <Row icon={<Key size={18} weight="bold" />} tone="gray" label={titles.recovery} value={data ? data.recoveryEnabled ? t("已设置", "On", "Activado") : t("未设置", "Not set up", "Sin configurar") : ""} onClick={() => open("recovery")} />
+    </Group>
+    <CrisisHelp language={language} open={crisisHelp} onOpenChange={setCrisisHelp} />
     <Group>
       <Row icon={<SignOut size={18} weight="bold" />} tone="gray" label={t("退出登录", "Sign out", "Cerrar sesión")} onClick={() => { keyboard.hide(); setSigningOut(true); }} testId="settings-logout" />
     </Group>

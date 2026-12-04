@@ -446,3 +446,20 @@ test("face maintenance queries only due calls and fail-open keeps the agreement 
   await f.reminders.runDue();
   assert.equal((await f.timeline()).filter((line) => line.kind === "review").length, 1);
 });
+
+
+test("the caller reads missed-call copy in the second person and the partner sees the caller’s name", async (t) => {
+  const f = await fixture(t);
+  const { body: { call } } = await f.start("two", f.a);
+  f.advance(61000);
+  await f.read(call.id, f.a);
+  const mine = (await f.timeline(f.a)).find((line) => line.handle === `face:${call.id}:invite`);
+  const theirs = (await f.timeline(f.b)).find((line) => line.handle === `face:${call.id}:invite`);
+  assert.deepEqual(mine.i18n, {
+    zh: "你想和 TA 说开，没接上。",
+    en: "You invited your partner to talk it through. The call was missed.",
+    es: "Tú propusiste hablarlo con tu pareja. No contestaron la llamada.",
+  });
+  assert.match(theirs.i18n.en, /^Alex invited you/);
+  assert.equal((await f.read(call.id, f.a)).status, "missed");
+});

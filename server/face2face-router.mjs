@@ -205,7 +205,7 @@ export function createFaceToFaceRouter({ store, mediator, voiceCalls, emit = () 
       if (paused) throw error(409, "face_paused");
       if (!canSpeak(call, userId)) throw error(403, "face_invalid");
       const speakerId = speakerOf(call, userId, chosen);
-      if (action === "speaking") return update((draft) => { draft.speaking = { ...draft.speaking, [speakerId]: now + 8000 }; });
+      if (action === "speaking") return update((draft) => { draft.speaking = { ...draft.speaking, [speakerId]: value === "stop" ? now : now + 8000 }; });
       const agent = action === "agent" && call.mode === "same";
       const line = clean(value, 1200);
       if ((!agent && action !== "say") || !ID.test(turnId || "") || !line) throw error(400, "face_invalid");
