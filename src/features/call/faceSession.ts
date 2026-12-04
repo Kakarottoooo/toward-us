@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { localized, type Language } from "../../i18n";
 import { jsonBody, relationshipApi } from "../relationship/api";
 import { relationshipEvents } from "../relationship/events";
@@ -39,7 +39,7 @@ export const faceEvent = (event: Event) => {
   catch { return null; }
 };
 
-export function useFaceSession(paired: boolean, language: Language) {
+export function useFaceSession(language: Language) {
   const current = useRef<FaceCall | null>(null);
   const [call, setCall] = useState<FaceCall | null>(null);
   const [offlineAt, setOfflineAt] = useState<number | null>(null);
@@ -55,7 +55,6 @@ export function useFaceSession(paired: boolean, language: Language) {
   }, [update]);
 
   useEffect(() => {
-    if (!paired) { current.current = null; setCall(null); return; }
     const events = relationshipEvents();
     const failed = () => { if (faceActive(current.current)) setOfflineAt((time) => time ?? Date.now()); };
     const check = () => { void refresh().catch(failed); };
@@ -69,7 +68,7 @@ export function useFaceSession(paired: boolean, language: Language) {
     window.addEventListener("offline", failed);
     check();
     return () => { events.close(); window.removeEventListener("online", check); window.removeEventListener("offline", failed); };
-  }, [paired, refresh]);
+  }, [refresh]);
 
   useEffect(() => {
     const deadline = call?.status === "ringing" ? call.ringUntil : call?.status === "active" ? call.deadline : null;
@@ -78,16 +77,18 @@ export function useFaceSession(paired: boolean, language: Language) {
     return () => window.clearTimeout(timer);
   }, [call?.id, call?.status, call?.ringUntil, call?.deadline, refresh]);
 
-  const start = async (mode: FaceCall["mode"], requestId: string) => {
+  const start = useCallback(async (mode: FaceCall["mode"], requestId: string) => {
     const { call: started } = await relationshipApi<Response>(FACE_PATH, jsonBody({ mode, language, requestId }));
     update(started);
     return started;
-  };
+  }, [language, update]);
   const act = useCallback(async (id: string, action: string, fields?: Parameters<typeof facePost>[2]) => {
     const result = await facePost(id, action, fields);
     update(result.call);
     setOfflineAt(null);
     return result.call;
   }, [update]);
-  return { call, offlineAt, start, act, refresh };
+  return useMemo(() => ({ call, offlineAt, start, act, refresh }), [call, offlineAt, start, act, refresh]);
 }
+
+export type FaceSession = ReturnType<typeof useFaceSession>;

@@ -41,7 +41,13 @@ export async function saveFace(tx, call, change, userId = call.ownerUserId) {
 
 export function faceTitle(lang) { return say(lang, "当面说开", "Talk it through", "Hablemos cara a cara"); }
 
-export const invitationWords = (lang, name, result) => {
+export const invitationWords = (lang, name, result, mine = false) => {
+  if (mine) {
+    if (result === "joined") return say(lang, "你发起的「当面说开」已接通。", "Your Talk It Through call connected.", "Se conectó tu llamada.");
+    if (result === "declined") return say(lang, "你想和 TA 说开。晚点再聊。", "You invited your partner to talk it through. Try another time.", "Tú propusiste hablarlo con tu pareja. Será en otro momento.");
+    if (result === "missed") return say(lang, "你想和 TA 说开，没接上。", "You invited your partner to talk it through. The call was missed.", "Tú propusiste hablarlo con tu pareja. No contestaron la llamada.");
+    if (result === "canceled") return say(lang, "你取消了通话邀请。", "You canceled the call invitation.", "Tú cancelaste la invitación a la llamada.");
+  }
   if (result === "joined") return say(lang, `${name} 发起的「当面说开」已接通。`, `${name}'s Talk It Through call connected.`, `Se conectó la llamada de ${name}.`);
   if (result === "declined") return say(lang, `${name} 想一起说开。晚点再聊。`, `${name} invited you to talk it through. Try another time.`, `${name} propuso hablar. Será en otro momento.`);
   if (result === "missed") return say(lang, `${name} 想一起说开，没接上。`, `${name} invited you to talk it through. The call was missed.`, `${name} propuso hablar. No se contestó la llamada.`);
@@ -51,7 +57,24 @@ export const invitationWords = (lang, name, result) => {
 
 export async function faceInviteOutcome(tx, call, status) {
   const i18n = togetherI18n((lang) => invitationWords(lang, call.names[call.ownerUserId], status));
-  return appendTogetherMessage(tx, { relationshipId: call.relationshipId, userId: call.ownerUserId, source: "voice", kind: "text", text: i18n[call.language], i18n, noAi: true, handle: `face:${call.id}:invite` });
+  return appendTogetherMessage(tx, { relationshipId: call.relationshipId, userId: call.ownerUserId, source: "voice", kind: "text", text: i18n[call.language], i18n, refs: [{ type: "face_invite", id: call.id, subject: call.ownerUserId, status }], noAi: true, handle: `face:${call.id}:invite` });
+}
+
+const inviteOutcomes = ["joined", "declined", "missed", "canceled"];
+
+export async function personalizeFaceInvites(store, userId, messages) {
+  return Promise.all(messages.map(async (line) => {
+    if (line.role !== "agent" || line.source !== "voice" || !line.handle?.startsWith("face:") || !line.handle.endsWith(":invite")) return line;
+    const ref = (line.refs || []).find(({ type }) => type === "face_invite");
+    let status = ref?.subject === userId ? ref.status : null;
+    if (!ref) {
+      const call = await store.getRelationshipRecordForUser(FACE_CALLS, line.handle.split(":")[1], userId);
+      if (call?.ownerUserId === userId) status = inviteOutcomes.find((result) => line.i18n?.en === invitationWords("en", call.names[userId], result));
+    }
+    if (!inviteOutcomes.includes(status)) return line;
+    const i18n = togetherI18n((lang) => invitationWords(lang, "", status, true));
+    return { ...line, i18n, text: i18n[Object.keys(i18n).find((lang) => line.i18n?.[lang] === line.text)] || i18n.en };
+  }));
 }
 
 export async function endFace(tx, call, { now, actor = null, summarize = true } = {}) {

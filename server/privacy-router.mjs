@@ -167,6 +167,19 @@ export function createPrivacyRouter({ store, production = false, closeConnection
   // This salutation is private to the member. Account names and invitations keep their verified profile name.
   // A member whose account name the server made up ("我", an email's local part) gets the name they gave first run as their
   // account name too, so the partner sees it (QA round 6, finding 3). Members who answered before this fix are caught up here.
+  router.route("/privacy/us-intro").get(async (req, res) => {
+    const userId = req.auth.user.id, context = await store.getRelationshipContext(userId);
+    const invited = hasPair(context) && context.members.some((member) => member.userId === userId && member.role === "B");
+    res.json({ show: Boolean(invited && (await settings(userId))?.usIntroRelationshipId !== context.relationship.id) });
+  }).put(async (req, res) => {
+    const userId = req.auth.user.id, context = await store.getRelationshipContext(userId);
+    if (!hasPair(context) || context.relationship.id !== req.body?.relationshipId || !context.members.some((member) => member.userId === userId && member.role === "B")) {
+      return res.sendStatus(409);
+    }
+    await store.transaction(`account:${userId}`, (tx) => updateSettings(userId, (record) => { record.usIntroRelationshipId = context.relationship.id; }, tx));
+    res.sendStatus(204);
+  });
+
   router.get("/privacy/first-run", async (req, res) => {
     const record = await settings(req.auth.user.id);
     if (record?.firstRunName && !nameWasChosen(req.auth.user)) {

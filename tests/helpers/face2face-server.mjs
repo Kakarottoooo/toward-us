@@ -23,7 +23,10 @@ const structured = mediator.structured;
 mediator.createRealtimeSession = async ({ sdp, includeProviderId }) => includeProviderId ? { sdp, providerId: crypto.randomUUID() } : sdp;
 mediator.endRealtimeById = async () => {};
 mediator.structured = async (params) => {
-  if (params.name === "face_turn") return { say: "I hear you.", suggestPause: false };
+  if (params.name === "face_turn") {
+    await new Promise((done) => setTimeout(done, 550));
+    return { say: "I hear you.", suggestPause: false };
+  }
   if (params.name !== "face_summary") return structured(params);
   const { transcript } = JSON.parse(params.input);
   const need = (speaker) => transcript.find((row) => row.speaker === speaker)?.text ?? null;

@@ -33,7 +33,7 @@ export function AiConsentScreen({ language, onAgreed, onDecline, header }: { lan
     try { const { aiConsentAt } = await relationshipApi<{ aiConsentAt: string }>("/api/privacy/ai-consent", { ...jsonBody({ agree: true, noticeVersion: AI_NOTICE_VERSION, language }), signal: AbortSignal.timeout(12000) }); onAgreed(aiConsentAt); }
     catch (error) { setNotice((error as Error).name === "TimeoutError" ? t("连接超时，请重试。", "Connection timed out. Try again.", "La conexión tardó demasiado. Inténtalo de nuevo.") : (error as Error).message); setBusy(false); }
   };
-  return <MobileScroll className="paper-screen ai-consent-screen" data-testid="ai-consent">
+  return <MobileScroll className="paper-screen ai-consent-screen plum-step" data-testid="ai-consent">
     <main className="ai-consent">
       {header}
       <span className="ai-consent-icon" aria-hidden="true"><ShieldCheck size={30} weight="fill" /></span>

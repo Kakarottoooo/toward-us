@@ -219,3 +219,26 @@ test("an invitee can decline an invitation; the code stops working and the invit
   assert.notEqual(await invite(a), code, "the inviter can send a new link");
   assert.equal((await request("/api/partner/invitations/ZZZZZZZZ/decline", { method: "POST" })).status, 404);
 }));
+
+
+test("the private coach receives stored solo status and a help-eligible send failure in all languages", (t) => harness(t, async ({ request, register, invite, modelCalls }) => {
+  const cookie = await register("Solo");
+  let identity = (await request("/api/auth/me", { cookie })).body;
+  assert.equal(identity.pairing?.status === "active", false);
+  await invite(cookie);
+  identity = (await request("/api/auth/me", { cookie })).body;
+  assert.equal(identity.pairing.status, "pending");
+  const post = (path, body) => request(path, { method: "POST", cookie, body });
+  assert.equal((await post("/api/privacy/ai-consent", { agree: true, noticeVersion: AI_NOTICE_VERSION })).status, 200);
+  const versions = { zh: "消息暂时没发出去，请重试。", en: "That message couldn’t be sent. Try again.", es: "El mensaje no se pudo enviar. Inténtalo de nuevo." };
+  for (const [language, error] of Object.entries(versions)) {
+    const opened = await post("/api/assistant/sessions", { language, timezone: "UTC", opened: true });
+    assert.equal(opened.status, 201);
+    const messages = `/api/assistant/sessions/${opened.body.session.id}/messages`;
+    const failed = await post(messages, { text: "What should I write back?", itemId: "review-retry-" + language, language });
+    assert.equal(failed.status, 503);
+    assert.deepEqual(failed.body, { code: "ai_screening_unavailable", error });
+    assert.equal((await request(`/api/assistant/sessions/${opened.body.session.id}`, { cookie })).body.session.messages.length, 0);
+  }
+  assert.equal(modelCalls.length, 0);
+}));

@@ -19,7 +19,7 @@
 }
 
 html.plum-entry {
-  .plum-welcome, .plum-auth {
+  .plum-welcome, .plum-auth, .plum-step {
     --plum: #300e29; --cream: #fff3de; --apricot: #ffdaa0;
     --mauve: #57344e; --soft-ink: #e4cbd9; --rose: #ff95af;
   }
@@ -39,7 +39,7 @@ html.plum-entry {
   }
   .plum-welcome h1 { margin: 0; color: var(--cream); font: 730 clamp(30px, 8.6vw, 50px)/1.12 var(--jian-sans); letter-spacing: -.035em; }
   .welcome-entry-actions { display: grid; gap: 5px; }
-  .plum-welcome .plum-primary, .plum-auth .split-cta {
+  .plum-welcome .plum-primary, .plum-auth .split-cta, .plum-step :is(.primary-action, .onboarding-next, .split-cta) {
     display: grid; place-items: center; width: 100%; min-height: 54px; padding: 10px 16px;
     border: 0; border-radius: 15px; background: var(--apricot); color: #301125;
     font: 700 21px/1.25 var(--jian-sans); box-shadow: none; cursor: pointer;
@@ -114,9 +114,9 @@ html.plum-entry {
 .language-offer-dismiss { width: 44px; height: 44px; }
 
 /* Fill the whole window, including the safe areas the native shell insets, with plum while an entry screen is shown. */
-html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite),
-html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite) body,
-html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite) #root { background: #300e29; }
+html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite, .paper-screen.plum-step),
+html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite, .paper-screen.plum-step) body,
+html.plum-entry:has(.plum-welcome, .plum-auth, .plum-invite, .paper-screen.plum-step) #root { background: #300e29; }
 /* The feedback button sat over the welcome headline; on the plum welcome it lives in the top corner instead. */
 html.plum-entry .home-screen:has(.plum-welcome) ~ .feedback-launch,
 html.plum-entry:has(.plum-welcome, .plum-invite) .feedback-launch { top: max(22px, env(safe-area-inset-top)); right: 16px; }
@@ -305,3 +305,26 @@ html.plum-entry .plum-auth.recovery-screen {
   .plum-invite .welcome-squirrel { width: min(24vh, 220px); }
   .plum-invite h1 { font-size: 44px; }
 }
+
+
+html.plum-entry .plum-step {
+  background: var(--plum);
+  color: var(--cream);
+  color-scheme: dark;
+}
+.plum-step :is(.first-run, .ai-consent, .ai-consent ul, .legal-links, .onboarding-card p, .onboarding-actions button) { color: inherit; }
+.plum-step :is(.ai-consent-icon, .secondary-action, .onboarding-secondary) { color: var(--cream); background: var(--mauve); border-color: var(--soft-ink); }
+.plum-step :is(.first-run-name input, .demo-names input, .demo-line-field input) { color: var(--cream); background: var(--mauve); border-color: var(--soft-ink); }
+.plum-step :is(.first-run-name input, .demo-names input, .demo-line-field input)::placeholder { color: var(--soft-ink); opacity: 1; }
+.plum-step :is(.legal-links a, .form-notice), .onboarding-card.plum-step > svg { color: var(--rose); }
+.plum-step :is(.primary-action, .split-cta):disabled { opacity: .62; }
+.plum-step :focus-visible { outline: 2px solid var(--apricot); outline-offset: -2px; }
+.plum-step .split-cta :is(img, i) { display: none; }
+.plum-step .split-cta > span { padding: 0; font: inherit; letter-spacing: 0; }
+html.plum-entry .plum-step .onboarding-next { color: var(--plum); }
+
+html.plum-entry .ai-consent-screen .ai-consent {
+  padding-top: max(20px, calc(var(--mobile-safe-area-top, 0px) + 12px), env(safe-area-inset-top));
+  gap: 12px;
+}
+html.plum-entry .ai-consent-screen .ai-consent > p:not(.form-notice) { color: var(--cream); }

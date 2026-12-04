@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { createApiApp } from "../server/app.mjs";
 import { createFileStore } from "../server/store.mjs";
 import { createMediator } from "../server/mediator.mjs";
-import { AI_CAPS, AI_LIMIT, AI_UNCHANGED, ANONYMOUS_DAILY_CAP, aiUsageReport, asAiUser, guardMediator, usesCheaperModel } from "../server/ai-budget.mjs";
+import { AI_CAPS, AI_LIMIT, AI_UNCHANGED, ANONYMOUS_DAILY_CAP, aiUsageReport, asAiUser, claimInteractiveNotice, guardMediator, interactiveAllowance, usesCheaperModel } from "../server/ai-budget.mjs";
 // The cost ledger and cost controls are tested with the call counting (kept in their own file, run in this one so the
 // test:app list stays unchanged and merges cleanly with other branches).
 import "./ai-ledger.test.mjs";
@@ -372,4 +372,20 @@ test("a deferred message that fails screening afterwards is removed for both par
   assert.deepEqual(notes.map(([userId, note]) => [userId, note.language]), [[f.a.user.id, "en"]]);
   assert.match(notes[0][1].text, /did not pass safety screening/);
   assert.deepEqual(pushes.map(([userId]) => userId), [f.a.user.id]);
+});
+
+
+test("approaching 80% uses the real UTC allowance and only one warning is claimed", async () => {
+  const { id } = await user("Allowance");
+  const now = new Date("2026-12-04T17:00:00Z");
+  const { mediator } = fakeModel(), guarded = guardMediator(mediator, { store, now: () => now });
+  const turn = () => asAiUser({ userId: id }, () => guarded.continueTogether({}));
+  const threshold = Math.ceil(AI_CAPS.free.person * 0.8);
+  for (let used = 0; used < threshold - 1; used += 1) await turn();
+  assert.equal((await interactiveAllowance(store, id, now)).nearLimit, false);
+  assert.equal(await claimInteractiveNotice(store, id, now), null);
+  await turn();
+  const claims = await Promise.all([claimInteractiveNotice(store, id, now), claimInteractiveNotice(store, id, now)]);
+  assert.deepEqual(claims.filter(Boolean), [{ remaining: AI_CAPS.free.person - threshold, resetAt: Date.parse("2026-12-05T00:00:00Z") }]);
+  assert.equal((await interactiveAllowance(store, id, new Date("2026-12-05T00:00:00Z"))).nearLimit, false);
 });

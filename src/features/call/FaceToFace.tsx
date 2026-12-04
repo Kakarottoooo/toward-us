@@ -16,6 +16,7 @@ const clock = (milliseconds: number) => {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 };
 const words = (language: Language) => (zh: string, en: string, es: string) => localized(language, zh, en, es);
+const lockWarning = (language: Language) => localized(language, "锁屏或切到后台可能断开通话。", "Locking your screen or switching apps may disconnect the call.", "Bloquear la pantalla o cambiar de aplicación puede desconectar la llamada.");
 const secondsFrom = (at: number | null, now: number) => Math.max(0, now - (at || now));
 
 function useClock(active = true) {
@@ -42,18 +43,21 @@ export function FaceModePicker({ language, open, busy, onOpenChange, onChoose, o
       <button type="button" disabled={busy} className="card-primary" onClick={() => setModes(true)} data-testid="face-choose-mode">{faceTitle(language)}</button>
       <button type="button" disabled={busy} className="card-secondary" onClick={onVoiceCall} data-testid="face-ourever-only">{t("只和 Ourever 聊", "Talk to Ourever only", "Hablar solo con Ourever")}</button>
     </>}</div>
+    {modes && <p className="face-note">{lockWarning(language)}</p>}
   </BottomSheet>;
 }
 
-export function FaceInvitation({ call, language, userId, busy, onAction }: {
-  call: FaceCall; language: Language; userId: string; busy: boolean; onAction: (action: string) => void;
+export function FaceInvitation({ call, language, userId, busy, problem, onAction }: {
+  call: FaceCall; language: Language; userId: string; busy: boolean; problem?: string; onAction: (action: string) => void;
 }) {
   const t = words(language), now = useClock(), mine = call.inviterId === userId, name = call.names[call.inviterId];
   return <div className="face-invite" data-testid="face-invite">
     <article className="conversation-card face-summary">
-      <header>{faceTitle(language)}</header>
-      <p role="status">{mine ? t("正在等对方接听", "Waiting for your partner", "Esperando a tu pareja") : t(`${name} 想和你一起说开`, `${name} invited you to talk it through`, `${name} quiere hablar contigo`)} · {clock((call.ringUntil || now) - now)}</p>
-      {!mine && <small>{t("字幕会保存在「我们俩」。", "Captions are saved in Us.", "Los subtítulos se guardan en Nosotros.")}</small>}
+      <header>{mine ? faceTitle(language) : name}</header>
+      <p role="status">{mine ? t("正在等对方接听", "Waiting for your partner", "Esperando a tu pareja") : t("想和你当面说开", "Wants to talk it through with you", "Quiere hablarlo contigo cara a cara")}</p>
+      <time aria-hidden="true">{clock((call.ringUntil || now) - now)}</time>
+      {!mine && <small>{t("字幕会保存在「我们俩」。", "Captions are saved in Us.", "Los subtítulos se guardan en Nosotros.")} {lockWarning(language)}</small>}
+      {problem && <p role="alert">{problem}</p>}
       <div className="card-actions"><button type="button" disabled={busy} className={mine ? "card-secondary" : "card-primary"} onClick={() => onAction(mine ? "end" : "join")} data-testid={mine ? "face-cancel" : "face-join"}>{mine ? t("取消", "Cancel", "Cancelar") : t("加入", "Join", "Unirme")}</button>{!mine && <button type="button" disabled={busy} className="card-secondary" onClick={() => onAction("decline")} data-testid="face-decline">{t("晚点", "Later", "Más tarde")}</button>}</div>
     </article>
   </div>;
@@ -92,7 +96,8 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
   const microphone = useFaceMicrophone(listeningAllowed && call.mode === "two");
   const live = useRef<LiveCall | null>(null);
   const [localState, setLocalState] = useState<"connecting" | "connected" | "ended">("connecting");
-  const [modelSpeaking, setModelSpeaking] = useState(false);
+  const [modelWorking, setModelWorking] = useState(false), [modelSpeaking, setModelSpeaking] = useState(false);
+  const [ttsPlaying, setTtsPlaying] = useState(false);
   const speaker = useRef(localSpeaker); speaker.current = localSpeaker;
   const audioPrefs = useRef({ muted, soundOff }); audioPrefs.current = { muted, soundOff };
   const captureAllowed = useRef(listeningAllowed); captureAllowed.current = listeningAllowed;
@@ -131,7 +136,12 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
     } catch { /* browser storage is unavailable */ }
   }, [call.id, call.mode, userId]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; captionWake.current?.(); }; }, []);
-  const speakingNow = (speakerId: string) => { void onAction("speaking", { speakerId }).catch(() => {}); };
+  const speechSignal = useRef(Promise.resolve());
+  const speakingNow = (speakerId: string, started = true) => {
+    speechSignal.current = speechSignal.current.then(async () => {
+      await onAction("speaking", { speakerId, value: started ? "start" : "stop" });
+    }).catch(() => {});
+  };
   const active = useRef(false); active.current = !paused && canSpeak && !offlineAt;
   useEffect(() => { if (active.current || !canSpeak) captionWake.current?.(); }, [paused, canSpeak, offlineAt]);
   const saveCaption = (value: string, id: string, speakerId: string | null) => {
@@ -160,26 +170,26 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
     const session = new LiveCall({
       language: call.language,
       start: (body) => relationshipApi("/api/voice/start", jsonBody({ ...body, channel: "us", faceCallId: call.id, language: call.language })),
-      post: async () => ({}), onCaptions: () => {}, onEnd: () => {}, onTask: (pending) => setModelSpeaking(pending > 0),
+      post: async () => ({}), onCaptions: () => {}, onEnd: () => {}, onTask: (pending) => setModelWorking(pending > 0),
       onState: (state, detail) => {
         if (live.current !== session) return;
         if (detail === "playback_blocked") { setPlaybackBlocked(true); setSoundOff(true); }
         if (state === "connecting" || state === "connected" || state === "ended") setLocalState(state);
         if (state === "connected") { setCaptionRetry(null); setMediaError(null); flushText(); }
         if (state === "ended") {
-          setModelSpeaking(false);
+          setModelWorking(false); setModelSpeaking(false);
           setMediaError(detail === "microphone_denied" ? "microphone" : "transcript");
           if (detail === "connection_lost" && hadCaptions.current) setCaptionRetry((since) => since ?? Date.now());
         }
       },
-      face: { speaker: () => speaker.current, label: (id) => call.names[id], speaking: speakingNow,
+      face: { speaker: () => speaker.current, label: (id) => call.names[id], speaking: speakingNow, playback: setModelSpeaking,
         caption: (id, speakerId, value) => saveCaption(value, id, speakerId) },
     });
     live.current = session;
     if (audioPrefs.current.muted) session.mute();
     if (audioPrefs.current.soundOff) void session.speaker();
     void session.start();
-    return () => { live.current = null; setModelSpeaking(false); void session.end(); };
+    return () => { live.current = null; setModelWorking(false); setModelSpeaking(false); void session.end(); };
   }, [call.id, call.mode, listeningAllowed, attempt]);
   useEffect(() => { if (localState === "connected") hadCaptions.current = true; }, [localState]);
   const transcription = useRealtimeTranscription({
@@ -190,6 +200,7 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
       return stream;
     },
     onSpeechStarted: (_id, speakerId) => speakingNow(speakerId),
+    onSpeechStopped: (_id, speakerId) => speakingNow(speakerId, false),
     onTranscript: (value, itemId, speakerId) => saveCaption(value, itemId, speakerId),
     onCommitted: () => {},
     onError: (_message, source) => {
@@ -231,14 +242,15 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
 
   const cancelSpeech = () => {
     spoken.current.clear();
+    setTtsPlaying(false);
     window.speechSynthesis?.cancel();
     applyMicMute();
   };
   const playLine = (text: string) => {
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = languageTag(call.language);
-    const done = () => { if (spoken.current.delete(utterance)) applyMicMute(); };
-    utterance.onstart = () => setPlaybackBlocked(false);
+    const done = () => { setTtsPlaying(false); if (spoken.current.delete(utterance)) applyMicMute(); };
+    utterance.onstart = () => { setPlaybackBlocked(false); setTtsPlaying(true); };
     utterance.onend = done;
     utterance.onerror = ({ error }) => { done(); if (!["canceled", "interrupted"].includes(error)) setPlaybackBlocked(true); };
     spoken.current.add(utterance);
@@ -290,19 +302,26 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
   const reconnecting = offlineAt !== null || peer.status === "reconnecting" || Boolean(captionRetry && now - captionRetry < 30_000);
   const disconnected = offlineAt !== null && now - offlineAt >= 30_000;
   const status = disconnected ? t("连接中断", "Connection lost", "Se perdió la conexión") : reconnecting ? t("正在重新连接…", "Reconnecting…", "Reconectando…") : call.mode === "same" && localState === "connecting" && canSpeak && !paused ? t("正在连接语音…", "Connecting voice…", "Conectando la voz…") : call.mode === "same" && localState === "ended" && !paused ? t("语音暂不可用", "Voice unavailable", "Audio no disponible") : peer.status === "connecting" ? t("正在接通双机语音…", "Connecting peer audio…", "Conectando el audio…") : peer.status === "failed" ? t("文字和字幕可用", "Text and captions available", "Texto y subtítulos disponibles") : t("已连接", "Connected", "Conectados");
-  const speaking = [...new Set([...call.speakingIds, ...(transcription.partial ? [transcription.partial.speakerId] : [])])];
+  const speaking = paused || disconnected ? [] : call.speakingIds;
+  const listening = canSpeak && !muted && (call.mode === "two" ? transcription.listening : localState === "connected");
+  const agentState = paused || reconnecting || call.aiError ? null
+    : !soundOff && (modelSpeaking || ttsPlaying) ? t("Ourever 正在说话", "Ourever is speaking", "Ourever está hablando")
+    : call.working || modelWorking ? t("Ourever 正在想", "Ourever is thinking", "Ourever está pensando")
+    : listening ? t("Ourever 正在听", "Ourever is listening", "Ourever está escuchando") : null;
   return <section className="face-live" data-testid="face-live" aria-label={faceTitle(language)} style={{ paddingBottom: bottomInset }}>
     <header className="face-live-header">
       <div><h2>{faceTitle(language)}</h2><time data-testid="face-timer">{clock(secondsFrom(call.startedAt, now))}</time></div>
       <p role="status" data-testid="face-connection">{status}{paused && ` · ${t("已暂停", "Paused", "En pausa")}`}</p>
+      <div className="face-activity" data-testid="face-activity">
+        <p className="face-speaking" role="status">{speaking.length ? t(`${speaking.map((id) => call.names[id]).join("、")} 正在说`, `Speaking: ${speaking.map((id) => call.names[id]).join(", ")}`, `Hablando: ${speaking.map((id) => call.names[id]).join(", ")}`) : t("等候发言", "Waiting for someone to speak", "Esperando a que alguien hable")}</p>
+        {agentState && <p role="status" data-testid="face-agent-state">{agentState}</p>}
+      </div>
     </header>
     <MobileScroll className="face-scroll"><div className="face-content">
       <FaceCaptions call={call} language={language} rows={transcription.partial?.text ? [...call.rows, { id: `partial-${transcription.partial.itemId}`, speakerId: transcription.partial.speakerId, text: transcription.partial.text }] : call.rows} />
-      <p className="face-speaking" aria-live="polite">{speaking.length ? t(`${speaking.map((id) => call.names[id]).join("、")} 正在说`, `Speaking: ${speaking.map((id) => call.names[id]).join(", ")}`, `Hablando: ${speaking.map((id) => call.names[id]).join(", ")}`) : t("正在等发言", "Waiting for someone to speak", "Esperando a que alguien hable")}</p>
       {paused && <div className="face-pause" role="status" data-testid="face-countdown"><strong>{clock(call.pausedUntil! - now)}</strong><button type="button" onClick={() => void run("resume")} data-testid="face-resume">{t("现在继续", "Resume now", "Reanudar ahora")}</button></div>}
       {!paused && call.mode === "same" && canSpeak && <div className="face-speakers" aria-label={t("选择谁在说", "Select who's speaking", "Elige quién habla")}>{call.members.map((id) => <button key={id} type="button" aria-pressed={localSpeaker === id} onClick={() => setSelected(id)} data-testid="face-speaker">{t(`现在是 ${call.names[id]} 在说`, `${call.names[id]} is speaking`, `Habla ${call.names[id]}`)}</button>)}</div>}
       {!canSpeak && <p>{t("你们正使用同一台手机，发言和语音在那台手机上进行。", "You're sharing one phone. Use that phone to speak and hear each other.", "Están usando un solo teléfono. Úsenlo para hablar y escucharse.")}</p>}
-      {!paused && (call.working || modelSpeaking) && <p role="status">{t("Ourever 正在回应…", "Ourever is responding…", "Ourever está respondiendo…")}</p>}
       {queued > 0 && <p role="status" data-testid="face-caption-queued">{t("字幕等待同步…", "Captions waiting to sync…", "Subtítulos pendientes de sincronizar…")}</p>}
       {undelivered > 0 && <p role="status" data-testid="face-text-undelivered">{t("文字已存入字幕，尚未送达 Ourever。重新连接后会发送。", "Text is saved in captions and hasn’t reached Ourever yet. It will send when voice reconnects.", "El texto está en los subtítulos y aún no llegó a Ourever. Se enviará al reconectar el audio.")}</p>}
       {canSpeak && transcription.connecting && <p role="status">{t("正在连接麦克风和字幕…", "Connecting microphone and captions…", "Conectando el micrófono y los subtítulos…")}</p>}
@@ -316,7 +335,6 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
       {playbackBlocked && !paused && <button type="button" onClick={() => { setSoundOff(false); void player.current?.play().catch(() => {}); if (live.current?.speakerMuted) live.current.speaker();
         if (call.mode === "two" && lastReply && window.speechSynthesis) playLine(lastReply.text);
         setPlaybackBlocked(false); }}>{t("启用播放", "Enable playback", "Activar sonido")}</button>}
-      <p className="face-note">{t("网页锁屏或切到后台可能断开这通电话。", "Locking your screen or switching apps on the web may disconnect the call.", "Bloquear la pantalla o cambiar de aplicación en la web puede desconectar la llamada.")}</p>
       {problem && <p role="alert">{problem}</p>}
     </div></MobileScroll>
     <footer className="face-controls">
@@ -326,7 +344,12 @@ export function FaceLivePanel({ call, language, userId, offlineAt, onAction, onR
         <button type="button" aria-pressed={soundOff} onClick={() => { if (!soundOff) cancelSpeech(); setSoundOff(!soundOff); }} data-testid="face-speaker-toggle">{soundOff ? <SpeakerSlash size={20} /> : <SpeakerHigh size={20} />}{soundOff ? t("声音已关", "Sound off", "Sin sonido") : t("扬声器", "Speaker", "Altavoz")}</button>
         <button type="button" className="face-end" onClick={leave} data-testid="face-end"><PhoneDisconnect size={21} />{t("结束", "End", "Colgar")}</button>
       </div>
-      {!paused && <div className="face-pause-tools"><label><span className="face-visually-hidden">{t("暂停时长", "Pause length", "Duración de la pausa")}</span><select value={cooldown} onChange={(event) => setCooldown(Number(event.target.value))} data-testid="face-pause-length">{[5, 10, 20].map((minutes) => <option key={minutes} value={minutes}>{t(`${minutes} 分钟`, `${minutes} min`, `${minutes} min`)}</option>)}</select></label><button type="button" onClick={() => { keyboard.hide(); void run("pause", { value: cooldown }); }} data-testid="face-pause">{t("暂停一下", "Take a break", "Hacer una pausa")}</button></div>}
+      {!paused && <div className="face-pause-tools">
+        <div role="group" aria-label={t("暂停时长", "Pause length", "Duración de la pausa")} className="face-pause-length" data-testid="face-pause-length">
+          {[5, 10, 20].map((minutes) => <button key={minutes} type="button" aria-pressed={cooldown === minutes} onClick={() => setCooldown(minutes)}>{t(`${minutes} 分钟`, `${minutes} min`, `${minutes} min`)}</button>)}
+        </div>
+        <button type="button" onClick={() => { keyboard.hide(); void run("pause", { value: cooldown }); }} data-testid="face-pause">{t("暂停一下", "Take a break", "Hacer una pausa")}</button>
+      </div>}
     </footer>
     <audio ref={player} autoPlay muted={soundOff || paused || Boolean(offlineAt)} />
   </section>;
