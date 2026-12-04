@@ -6,7 +6,7 @@ import { test } from "node:test";
 import express from "express";
 import { flushAiLedger, installAiLedger, recordAiCall } from "../server/ai-ledger.mjs";
 import { createAssistantRouter } from "../server/assistant-router.mjs";
-import { createFaceToFaceRouter } from "../server/face2face-router.mjs";
+import { createFaceToFaceRouter, faceTurn } from "../server/face2face-router.mjs";
 import { DAY, FACE_CALLS, tickFaceCalls } from "../server/face2face-records.mjs";
 import { createPrivacyRouter, setAiConsent } from "../server/privacy-router.mjs";
 import { createMediator } from "../server/mediator.mjs";
@@ -19,6 +19,16 @@ import { mockModeration } from "./helpers/moderation.mjs";
 const summary = { firstNeed: "A predictable schedule", secondNeed: "A little rest", common: "Make dinner easier", nextStep: "Write tomorrow's chores together at dinner." };
 const turn = { say: "What matters to each of you here?", suggestPause: false };
 const SDP = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n";
+
+test("the facilitator checks immediate safety when safe to answer and avoids repetitive questions", () => {
+  for (const [language, name] of [["zh", "Simplified Chinese (Mandarin)"], ["en", "English"], ["es", "Spanish"]]) {
+    const { instructions } = faceTurn({ language, sharedContext: {}, transcript: [] });
+    assert.ok(instructions.includes(`Use short, natural language in ${name}.`));
+    assert.match(instructions, /threats, coercion, controlling behavior or violence, stop mediating/);
+    assert.match(instructions, /When it is safe for them to answer, ask the person at risk whether they are safe right now, without asking them to disclose details on the shared call/);
+    assert.match(instructions, /Tailor each intervention to what just happened\. Ask a question only when it helps, and avoid repeating the same closing prompt/);
+  }
+});
 
 async function fixture(t, { model, providerStart } = {}) {
   const base = resolve("work", "face2face-tests");
